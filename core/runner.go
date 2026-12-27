@@ -1,0 +1,388 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"time"
+)
+
+// RunnerOption configures a transactional Runner.
+type RunnerOption[S comparable, E comparable, C any] func(*Runner[S, E, C])
+
+// WithRunnerClock sets the clock used for instance timestamps and transition IDs.
+func WithRunnerClock[S comparable, E comparable, C any](c Clock) RunnerOption[S, E, C] {
+	return func(r *Runner[S, E, C]) {
+		if c != nil {
+			r.clock = c
+		}
+	}
+}
+
+// WithOnTransitionTx registers a hook executed inside the same transaction as the state update and audit insert.
+func WithOnTransitionTx[S comparable, E comparable, C any](fn func(ctx context.Context, rec TransitionRecord, data C) error) RunnerOption[S, E, C] {
+	return func(r *Runner[S, E, C]) {
+		if fn != nil {
+			r.onTransitionTx = append(r.onTransitionTx, fn)
+		}
+	}
+}
+
+// WithAfterCommit registers a hook executed after Store.Transition returns without error.
+func WithAfterCommit[S comparable, E comparable, C any](fn func(ctx context.Context, rec TransitionRecord, data C) error) RunnerOption[S, E, C] {
+	return func(r *Runner[S, E, C]) {
+		if fn != nil {
+			r.afterCommit = append(r.afterCommit, fn)
+		}
+	}
+}
+
+type initOptions struct {
+	metadata map[string]string
+}
+
+// InitOption configures Runner.Init.
+type InitOption func(*initOptions)
+
+// WithInitialMetadata attaches initial metadata to the newly created entity instance.
+func WithInitialMetadata(md map[string]string) InitOption {
+	return func(o *initOptions) {
+		o.metadata = cloneMetadata(md)
+	}
+}
+
+type fireOptions struct {
+	hasExpectedVersion     bool
+	expectedVersion        int64
+	actor                  string
+	reason                 string
+	transitionMetadata     map[string]string
+	instanceMetadata       map[string]string
+	updateInstanceMetadata bool
+}
+
+// FireOption configures Runner.Fire.
+type FireOption func(*fireOptions)
+
+// WithExpectedVersion enforces an explicit optimistic lock version check before transitioning.
+func WithExpectedVersion(v int64) FireOption {
+	return func(o *fireOptions) {
+		o.hasExpectedVersion = true
+		o.expectedVersion = v
+	}
+}
+
+// WithActor records the actor responsible for the transition in the audit log.
+func WithActor(actor string) FireOption {
+	return func(o *fireOptions) {
+		o.actor = actor
+	}
+}
+
+// WithReason records the transition reason in the audit log.
+func WithReason(reason string) FireOption {
+	return func(o *fireOptions) {
+		o.reason = reason
+	}
+}
+
+// WithTransitionMetadata attaches metadata to the immutable transition audit record.
+func WithTransitionMetadata(md map[string]string) FireOption {
+	return func(o *fireOptions) {
+		o.transitionMetadata = cloneMetadata(md)
+	}
+}
+
+// WithInstanceMetadata replaces the persisted instance metadata upon successful transition.
+func WithInstanceMetadata(md map[string]string) FireOption {
+	return func(o *fireOptions) {
+		o.updateInstanceMetadata = true
+		o.instanceMetadata = cloneMetadata(md)
+	}
+}
+
+type auditOptions struct {
+	afterVersion int64
+	limit        int
+	offset       int
+	descending   bool
+}
+
+// AuditOption configures Runner.Audit.
+type AuditOption func(*auditOptions)
+
+// WithAuditLimit limits the maximum number of audit records returned.
+func WithAuditLimit(n int) AuditOption {
+	return func(o *auditOptions) {
+		o.limit = n
+	}
+}
+
+// WithAuditOffset sets the pagination offset for audit queries.
+func WithAuditOffset(n int) AuditOption {
+	return func(o *auditOptions) {
+		o.offset = n
+	}
+}
+
+// WithAfterVersion restricts audit results to records with version greater than v.
+func WithAfterVersion(v int64) AuditOption {
+	return func(o *auditOptions) {
+		o.afterVersion = v
+	}
+}
+
+// WithAuditDescending orders audit records newest-first when desc is true.
+func WithAuditDescending(desc bool) AuditOption {
+	return func(o *auditOptions) {
+		o.descending = desc
+	}
+}
+
+// Stateful represents a persisted entity instance paired with its typed machine state.
+type Stateful[S comparable] struct {
+	EntityType string
+	EntityID   string
+	State      S
+	Version    int64
+	Metadata   map[string]string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// FireResult contains the updated entity instance, audit record, and transition summary.
+type FireResult[S comparable, E comparable] struct {
+	Instance   Stateful[S]
+	Transition TransitionRecord
+	From       S
+	Event      E
+	To         S
+	Changed    bool
+}
+
+// Runner orchestrates validated state transitions against a persistent Store.
+type Runner[S comparable, E comparable, C any] struct {
+	store          Store
+	machine        *Machine[S, E, C]
+	clock          Clock
+	onTransitionTx []func(ctx context.Context, rec TransitionRecord, data C) error
+	afterCommit    []func(ctx context.Context, rec TransitionRecord, data C) error
+}
+
+// NewRunner constructs a transactional Runner bound to store and machine.
+func NewRunner[S comparable, E comparable, C any](store Store, machine *Machine[S, E, C], opts ...RunnerOption[S, E, C]) (*Runner[S, E, C], error) {
+	if store == nil {
+		return nil, ErrNilStore
+	}
+	if machine == nil {
+		return nil, ErrNilMachine
+	}
+	r := &Runner[S, E, C]{
+		store:   store,
+		machine: machine,
+		clock:   RealClock{},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r, nil
+}
+
+// Init creates a new entity instance at the machine's initial state with version 1.
+func (r *Runner[S, E, C]) Init(ctx context.Context, entityType, entityID string, opts ...InitOption) (Instance, error) {
+	if entityType == "" {
+		return Instance{}, ErrEmptyEntityType
+	}
+	if entityID == "" {
+		return Instance{}, ErrEmptyEntityID
+	}
+
+	var cfg initOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	now := r.clock.Now().UTC()
+	inst := Instance{
+		EntityType:   entityType,
+		EntityID:     entityID,
+		CurrentState: r.machine.StateName(r.machine.InitialState()),
+		Version:      1,
+		Metadata:     cloneMetadata(cfg.metadata),
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := r.store.Create(ctx, inst); err != nil {
+		return Instance{}, err
+	}
+	return inst, nil
+}
+
+// Load retrieves an entity instance and parses its current state using the machine definition.
+func (r *Runner[S, E, C]) Load(ctx context.Context, entityType, entityID string) (Stateful[S], error) {
+	if entityType == "" {
+		return Stateful[S]{}, ErrEmptyEntityType
+	}
+	if entityID == "" {
+		return Stateful[S]{}, ErrEmptyEntityID
+	}
+
+	inst, err := r.store.Load(ctx, entityType, entityID)
+	if err != nil {
+		return Stateful[S]{}, err
+	}
+	st, err := r.machine.ParseState(inst.CurrentState)
+	if err != nil {
+		return Stateful[S]{}, err
+	}
+
+	return Stateful[S]{
+		EntityType: inst.EntityType,
+		EntityID:   inst.EntityID,
+		State:      st,
+		Version:    inst.Version,
+		Metadata:   cloneMetadata(inst.Metadata),
+		CreatedAt:  inst.CreatedAt,
+		UpdatedAt:  inst.UpdatedAt,
+	}, nil
+}
+
+// Fire transitions an entity instance atomically with optimistic locking and audit logging.
+func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string, event E, data C, opts ...FireOption) (FireResult[S, E], error) {
+	if entityType == "" {
+		return FireResult[S, E]{}, ErrEmptyEntityType
+	}
+	if entityID == "" {
+		return FireResult[S, E]{}, ErrEmptyEntityID
+	}
+
+	var cfg fireOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	inst, err := r.store.Load(ctx, entityType, entityID)
+	if err != nil {
+		return FireResult[S, E]{}, err
+	}
+
+	expectedVersion := inst.Version
+	if cfg.hasExpectedVersion {
+		if inst.Version != cfg.expectedVersion {
+			return FireResult[S, E]{}, fmt.Errorf("%w: expected %d, got %d", ErrVersionConflict, cfg.expectedVersion, inst.Version)
+		}
+		expectedVersion = cfg.expectedVersion
+	}
+
+	fromState, err := r.machine.ParseState(inst.CurrentState)
+	if err != nil {
+		return FireResult[S, E]{}, err
+	}
+
+	plan, err := r.machine.Evaluate(ctx, fromState, event, data)
+	if err != nil {
+		return FireResult[S, E]{}, err
+	}
+
+	now := r.clock.Now().UTC()
+	transitionID, err := generateMonotonicID(now)
+	if err != nil {
+		return FireResult[S, E]{}, fmt.Errorf("fsm: generate transition id: %w", err)
+	}
+
+	req := TransitionRequest{
+		TransitionID:           transitionID,
+		EntityType:             entityType,
+		EntityID:               entityID,
+		FromState:              r.machine.StateName(plan.From),
+		Event:                  r.machine.EventName(plan.Event),
+		ToState:                r.machine.StateName(plan.To),
+		ExpectedVersion:        expectedVersion,
+		Actor:                  cfg.actor,
+		Reason:                 cfg.reason,
+		TransitionMetadata:     cloneMetadata(cfg.transitionMetadata),
+		InstanceMetadata:       cloneMetadata(cfg.instanceMetadata),
+		UpdateInstanceMetadata: cfg.updateInstanceMetadata,
+		Now:                    now,
+	}
+
+	txHook := func(txCtx context.Context, rec TransitionRecord) error {
+		if err := plan.RunEffects(txCtx); err != nil {
+			return err
+		}
+		for _, hook := range r.onTransitionTx {
+			if err := hook(txCtx, rec, data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	updatedInst, rec, err := r.store.Transition(ctx, req, txHook)
+	if err != nil {
+		return FireResult[S, E]{}, err
+	}
+
+	for _, hook := range r.afterCommit {
+		if err := hook(ctx, rec, data); err != nil {
+			return FireResult[S, E]{}, err
+		}
+	}
+
+	return FireResult[S, E]{
+		Instance: Stateful[S]{
+			EntityType: updatedInst.EntityType,
+			EntityID:   updatedInst.EntityID,
+			State:      plan.To,
+			Version:    updatedInst.Version,
+			Metadata:   cloneMetadata(updatedInst.Metadata),
+			CreatedAt:  updatedInst.CreatedAt,
+			UpdatedAt:  updatedInst.UpdatedAt,
+		},
+		Transition: rec,
+		From:       plan.From,
+		Event:      plan.Event,
+		To:         plan.To,
+		Changed:    plan.Changed,
+	}, nil
+}
+
+// Audit queries transition audit records using the provided filters and sorting options.
+func (r *Runner[S, E, C]) Audit(ctx context.Context, entityType, entityID string, opts ...AuditOption) ([]TransitionRecord, error) {
+	var cfg auditOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return r.store.Audit(ctx, AuditQuery{
+		EntityType:   entityType,
+		EntityID:     entityID,
+		AfterVersion: cfg.afterVersion,
+		Limit:        cfg.limit,
+		Offset:       cfg.offset,
+		Descending:   cfg.descending,
+	})
+}
+
+// generateMonotonicID generates a 32-hex-char time-ordered identifier (UUIDv7-style layout).
+func generateMonotonicID(now time.Time) (string, error) {
+	var raw [16]byte
+	ms := uint64(now.UnixMilli())
+	binary.BigEndian.PutUint32(raw[0:4], uint32(ms>>16))
+	binary.BigEndian.PutUint16(raw[4:6], uint16(ms))
+	if _, err := rand.Read(raw[6:]); err != nil {
+		return "", err
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x70
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return hex.EncodeToString(raw[:]), nil
+}

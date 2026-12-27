@@ -1,0 +1,237 @@
+package core
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+type diagramEdge struct {
+	fromName     string
+	eventName    string
+	toName       string
+	guardSummary string
+}
+
+// Mermaid renders the machine as a deterministic Mermaid stateDiagram-v2 definition.
+func (m *Machine[S, E, C]) Mermaid() string {
+	var b strings.Builder
+
+	stateIDs := make(map[string]string, len(m.sortedStates))
+	usedIDs := make(map[string]bool, len(m.sortedStates))
+	stateNames := make([]string, 0, len(m.sortedStates))
+
+	for _, st := range m.sortedStates {
+		name := m.stateNames[st]
+		stateNames = append(stateNames, name)
+		if isMermaidIdent(name) {
+			stateIDs[name] = name
+			usedIDs[name] = true
+		}
+	}
+
+	var aliases []string
+	for _, name := range stateNames {
+		if _, ok := stateIDs[name]; ok {
+			continue
+		}
+		base := sanitizeMermaidID(name)
+		candidate := base
+		suffix := 2
+		for usedIDs[candidate] {
+			candidate = fmt.Sprintf("%s_%d", base, suffix)
+			suffix++
+		}
+		usedIDs[candidate] = true
+		stateIDs[name] = candidate
+		aliases = append(aliases, name)
+	}
+
+	b.WriteString("stateDiagram-v2\n")
+	b.WriteString("    [*] --> ")
+	b.WriteString(stateIDs[m.stateNames[m.initial]])
+	b.WriteByte('\n')
+
+	for _, name := range aliases {
+		b.WriteString("    state \"")
+		b.WriteString(escapeDiagramText(name))
+		b.WriteString("\" as ")
+		b.WriteString(stateIDs[name])
+		b.WriteByte('\n')
+	}
+
+	edges := m.sortedEdges()
+	for _, e := range edges {
+		b.WriteString("    ")
+		b.WriteString(stateIDs[e.fromName])
+		b.WriteString(" --> ")
+		b.WriteString(stateIDs[e.toName])
+		b.WriteString(" : ")
+		b.WriteString(escapeMermaidLabel(e.label()))
+		b.WriteByte('\n')
+	}
+
+	for _, st := range m.sortedStates {
+		if spec := m.states[st]; spec != nil && spec.isFinal {
+			b.WriteString("    ")
+			b.WriteString(stateIDs[m.stateNames[st]])
+			b.WriteString(" --> [*]\n")
+		}
+	}
+
+	return b.String()
+}
+
+// DOT renders the machine as a deterministic Graphviz digraph definition.
+func (m *Machine[S, E, C]) DOT() string {
+	var b strings.Builder
+
+	b.WriteString("digraph fsm {\n")
+	b.WriteString("  rankdir=LR;\n")
+	b.WriteString("  __start [shape=point, width=0.15];\n")
+	b.WriteString("  __start -> \"")
+	b.WriteString(escapeDiagramText(m.stateNames[m.initial]))
+	b.WriteString("\";\n")
+
+	for _, st := range m.sortedStates {
+		name := escapeDiagramText(m.stateNames[st])
+		if spec := m.states[st]; spec != nil && spec.isFinal {
+			b.WriteString("  \"")
+			b.WriteString(name)
+			b.WriteString("\" [shape=doublecircle];\n")
+		} else {
+			b.WriteString("  \"")
+			b.WriteString(name)
+			b.WriteString("\" [shape=box, style=rounded];\n")
+		}
+	}
+
+	edges := m.sortedEdges()
+	for _, e := range edges {
+		b.WriteString("  \"")
+		b.WriteString(escapeDiagramText(e.fromName))
+		b.WriteString("\" -> \"")
+		b.WriteString(escapeDiagramText(e.toName))
+		b.WriteString("\" [label=\"")
+		b.WriteString(escapeDiagramText(e.label()))
+		b.WriteString("\"];\n")
+	}
+
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func (m *Machine[S, E, C]) sortedEdges() []diagramEdge {
+	edges := make([]diagramEdge, 0, len(m.transitions))
+	for _, tr := range m.transitions {
+		var guardSummary string
+		if len(tr.guards) > 0 {
+			parts := make([]string, len(tr.guards))
+			for i, g := range tr.guards {
+				if g.name == "" {
+					parts[i] = "guard"
+				} else {
+					parts[i] = g.name
+				}
+			}
+			guardSummary = strings.Join(parts, " && ")
+		}
+		edges = append(edges, diagramEdge{
+			fromName:     m.stateNames[tr.from],
+			eventName:    m.eventNames[tr.event],
+			toName:       m.stateNames[tr.to],
+			guardSummary: guardSummary,
+		})
+	}
+
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].fromName != edges[j].fromName {
+			return edges[i].fromName < edges[j].fromName
+		}
+		if edges[i].eventName != edges[j].eventName {
+			return edges[i].eventName < edges[j].eventName
+		}
+		if edges[i].toName != edges[j].toName {
+			return edges[i].toName < edges[j].toName
+		}
+		return edges[i].guardSummary < edges[j].guardSummary
+	})
+	return edges
+}
+
+func (e diagramEdge) label() string {
+	if e.guardSummary == "" {
+		return e.eventName
+	}
+	return e.eventName + " [" + e.guardSummary + "]"
+}
+
+func isMermaidIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeMermaidID(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastUnderscore := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if isAlpha || isDigit || ch == '_' {
+			if b.Len() == 0 && isDigit {
+				b.WriteString("s_")
+			}
+			b.WriteByte(ch)
+			lastUnderscore = ch == '_'
+			continue
+		}
+		if !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "state"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		return "s_" + out
+	}
+	return out
+}
+
+func escapeDiagramText(s string) string {
+	replacer := strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+		"\n", `\n`,
+		"\r", `\r`,
+		"\t", `\t`,
+	)
+	return replacer.Replace(s)
+}
+
+func escapeMermaidLabel(s string) string {
+	replacer := strings.NewReplacer(
+		"\r\n", " ",
+		"\n", " ",
+		"\r", " ",
+		"\t", " ",
+	)
+	return replacer.Replace(s)
+}

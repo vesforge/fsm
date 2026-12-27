@@ -1,0 +1,154 @@
+package fsm
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/console"
+
+	"github.com/vesforge/fsm/core"
+)
+
+const defaultAuditLimit = 50
+
+var (
+	_ laravel.Command = (*diagramCommand)(nil)
+	_ laravel.Command = (*auditCommand)(nil)
+)
+
+type diagramCommand struct {
+	cfg     Config
+	machine string
+	format  string
+}
+
+func (*diagramCommand) Name() string { return "fsm:diagram" }
+
+func (*diagramCommand) Description() string {
+	return "Export a registered finite state machine diagram as Mermaid or Graphviz DOT"
+}
+
+func (cmd *diagramCommand) Flags(flags *flag.FlagSet) {
+	flags.StringVar(&cmd.machine, "machine", "", "Registered machine name to export (optional when only one machine is configured)")
+	flags.StringVar(&cmd.format, "format", "mermaid", "Output format: mermaid or dot")
+}
+
+func (cmd *diagramCommand) Run(_ context.Context, c *console.Console) error {
+	if len(cmd.cfg.Machines) == 0 {
+		return errors.New("fsm/laravel: no machines registered in Config.Machines")
+	}
+
+	names := sortedMachineNames(cmd.cfg.Machines)
+	target := strings.TrimSpace(cmd.machine)
+	if target == "" {
+		if len(names) == 1 {
+			target = names[0]
+		} else {
+			return fmt.Errorf("fsm/laravel: -machine is required when multiple machines are registered (available: %s)", strings.Join(names, ", "))
+		}
+	}
+
+	exporter, ok := cmd.cfg.Machines[target]
+	if !ok || exporter == nil {
+		return fmt.Errorf("fsm/laravel: unknown machine %q (available: %s)", target, strings.Join(names, ", "))
+	}
+
+	var out string
+	switch strings.ToLower(strings.TrimSpace(cmd.format)) {
+	case "", "mermaid":
+		out = exporter.Mermaid()
+	case "dot":
+		out = exporter.DOT()
+	default:
+		return fmt.Errorf("fsm/laravel: unsupported diagram format %q (expected mermaid or dot)", cmd.format)
+	}
+
+	_, err := fmt.Fprintln(c.Stdout(), strings.TrimRight(out, "\r\n"))
+	return err
+}
+
+func sortedMachineNames(machines map[string]DiagramExporter) []string {
+	names := make([]string, 0, len(machines))
+	for name := range machines {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+type auditCommand struct {
+	cfg           Config
+	entityType    string
+	entityID      string
+	limit         int
+	desc          bool
+	storeOverride core.Store
+}
+
+func (*auditCommand) Name() string { return "fsm:audit" }
+
+func (*auditCommand) Description() string {
+	return "Inspect the transition audit log for FSM entities"
+}
+
+func (cmd *auditCommand) Flags(flags *flag.FlagSet) {
+	flags.StringVar(&cmd.entityType, "type", "", "Filter transitions by entity type")
+	flags.StringVar(&cmd.entityID, "id", "", "Filter transitions by entity ID")
+	flags.IntVar(&cmd.limit, "limit", defaultAuditLimit, "Maximum number of transition records to return")
+	flags.BoolVar(&cmd.desc, "desc", false, "Order transitions newest-first")
+}
+
+func (cmd *auditCommand) Run(ctx context.Context, c *console.Console) error {
+	store := cmd.storeOverride
+	if store == nil {
+		var err error
+		store, err = StoreFromContext(ctx, cmd.cfg)
+		if err != nil {
+			return err
+		}
+	}
+
+	limit := cmd.limit
+	if limit <= 0 {
+		limit = defaultAuditLimit
+	}
+
+	records, err := store.Audit(ctx, core.AuditQuery{
+		EntityType: strings.TrimSpace(cmd.entityType),
+		EntityID:   strings.TrimSpace(cmd.entityID),
+		Limit:      limit,
+		Descending: cmd.desc,
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(records) == 0 {
+		c.Info("No transitions found.")
+		return nil
+	}
+
+	rows := make([][]string, 0, len(records))
+	for _, rec := range records {
+		rows = append(rows, []string{
+			strconv.FormatInt(rec.Version, 10),
+			rec.EntityType + ":" + rec.EntityID,
+			rec.FromState,
+			rec.Event,
+			rec.ToState,
+			rec.Actor,
+			rec.Reason,
+			rec.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+
+	c.Table([]string{"Version", "Entity", "From", "Event", "To", "Actor", "Reason", "Created At"}, rows)
+	return nil
+}
