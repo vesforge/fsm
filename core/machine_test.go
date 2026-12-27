@@ -115,9 +115,15 @@ func TestBuilderValidationErrors(t *testing.T) {
 			State("a", core.WithOnEnter[string, struct{}](nil)).
 			OnExit("a", nil).
 			Transition("a", "go", "b", core.WithGuard[string, string, struct{}]("g", nil), core.WithAction[string, string, struct{}]("act", nil)).
+			Transition("a", "go", "c", core.WithGuard[string, string, struct{}]("g2", func(context.Context, core.TransitionContext[string, string, struct{}]) (bool, error) {
+				return true, nil
+			})).
 			Build()
 		if !errors.Is(err, core.ErrNilCallback) {
 			t.Fatalf("expected ErrNilCallback, got %v", err)
+		}
+		if errors.Is(err, core.ErrDuplicateTransition) {
+			t.Fatalf("nil guard must not trigger spurious ErrDuplicateTransition, got %v", err)
 		}
 	})
 

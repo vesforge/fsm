@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 	"time"
 
@@ -15,14 +16,17 @@ import (
 
 var _ core.Store = (*FSMStore)(nil)
 
-const defaultAuditLimit = 100
+// DefaultAuditLimit is the default maximum number of audit records returned when AuditQuery.Limit <= 0.
+const DefaultAuditLimit = core.DefaultAuditLimit
 
-// FSMStore implements core.Store for MySQL 8+.
+// FSMStore implements core.Store for MySQL 8+ and MariaDB 10.6+.
+// Configure the DSN with `?parseTime=true&loc=UTC`.
 type FSMStore struct {
 	store *Store
 }
 
-// Create persists a new entity instance, returning core.ErrEntityAlreadyExists on duplicate key.
+// Create persists a new entity instance, returning core.ErrEntityAlreadyExists on duplicate key (Error 1062).
+// Uses a plain INSERT rather than INSERT IGNORE so strict length, NOT NULL, and JSON validation errors surface.
 func (s *FSMStore) Create(ctx context.Context, inst core.Instance) error {
 	metaJSON, err := marshalMetadata(inst.Metadata)
 	if err != nil {
@@ -30,12 +34,12 @@ func (s *FSMStore) Create(ctx context.Context, inst core.Instance) error {
 	}
 
 	query := fmt.Sprintf(`
-		INSERT IGNORE INTO %s (
+		INSERT INTO %s (
 			entity_type, entity_id, current_state, version, metadata, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, s.store.tableName("fsm_instances"))
 
-	res, err := s.store.txOrDB(ctx).ExecContext(ctx, query,
+	_, err = s.store.txOrDB(ctx).ExecContext(ctx, query,
 		inst.EntityType,
 		inst.EntityID,
 		inst.CurrentState,
@@ -45,15 +49,10 @@ func (s *FSMStore) Create(ctx context.Context, inst core.Instance) error {
 		inst.UpdatedAt.UTC(),
 	)
 	if err != nil {
+		if isDuplicateKeyError(err) {
+			return fmt.Errorf("%w: %s/%s", core.ErrEntityAlreadyExists, inst.EntityType, inst.EntityID)
+		}
 		return fmt.Errorf("mysql: create fsm instance: %w", err)
-	}
-
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("mysql: create fsm instance rows affected: %w", err)
-	}
-	if affected == 0 {
-		return fmt.Errorf("%w: %s/%s", core.ErrEntityAlreadyExists, inst.EntityType, inst.EntityID)
 	}
 	return nil
 }
@@ -98,7 +97,7 @@ func (s *FSMStore) Load(ctx context.Context, entityType, entityID string) (core.
 
 // Transition atomically updates the entity instance with optimistic locking, inserts an audit record,
 // and invokes txHook inside the active transaction before committing.
-func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook func(ctx context.Context, rec core.TransitionRecord) error) (core.Instance, core.TransitionRecord, error) {
+func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook core.TransitionHook) (core.TransitionResult, error) {
 	activeTx := s.store.txOrNil(ctx)
 	var (
 		dbtx    core.DBTX
@@ -109,14 +108,14 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		var err error
 		tx, err = s.store.db.BeginTx(ctx, nil)
 		if err != nil {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: begin transition tx: %w", err)
+			return core.TransitionResult{}, fmt.Errorf("mysql: begin transition tx: %w", err)
 		}
 		defer func() { _ = tx.Rollback() }()
 		dbtx = tx
 		hookCtx = core.WithTx(ctx, tx)
 	} else {
 		dbtx = activeTx
-		hookCtx = ctx
+		hookCtx = core.WithTx(ctx, activeTx)
 	}
 
 	nowUTC := req.Now.UTC()
@@ -130,12 +129,12 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 	if req.UpdateInstanceMetadata {
 		instMetaJSON, marshalErr := marshalMetadata(req.InstanceMetadata)
 		if marshalErr != nil {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: marshal instance metadata: %w", marshalErr)
+			return core.TransitionResult{}, fmt.Errorf("mysql: marshal instance metadata: %w", marshalErr)
 		}
 		updateQuery := fmt.Sprintf(`
 			UPDATE %s
 			SET current_state = ?, version = version + 1, updated_at = ?, metadata = ?
-			WHERE entity_type = ? AND entity_id = ? AND version = ?
+			WHERE entity_type = ? AND entity_id = ? AND version = ? AND current_state = ?
 		`, instancesTable)
 		res, err = dbtx.ExecContext(ctx, updateQuery,
 			req.ToState,
@@ -144,12 +143,13 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			req.EntityType,
 			req.EntityID,
 			req.ExpectedVersion,
+			req.FromState,
 		)
 	} else {
 		updateQuery := fmt.Sprintf(`
 			UPDATE %s
 			SET current_state = ?, version = version + 1, updated_at = ?
-			WHERE entity_type = ? AND entity_id = ? AND version = ?
+			WHERE entity_type = ? AND entity_id = ? AND version = ? AND current_state = ?
 		`, instancesTable)
 		res, err = dbtx.ExecContext(ctx, updateQuery,
 			req.ToState,
@@ -157,15 +157,16 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			req.EntityType,
 			req.EntityID,
 			req.ExpectedVersion,
+			req.FromState,
 		)
 	}
 	if err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: update fsm instance: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("mysql: update fsm instance: %w", err)
 	}
 
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: transition rows affected: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("mysql: transition rows affected: %w", err)
 	}
 	if affected == 0 {
 		var exists int
@@ -176,12 +177,12 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		`, instancesTable)
 		existsErr := dbtx.QueryRowContext(ctx, existsQuery, req.EntityType, req.EntityID).Scan(&exists)
 		if errors.Is(existsErr, sql.ErrNoRows) {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("%w: %s/%s", core.ErrEntityNotFound, req.EntityType, req.EntityID)
+			return core.TransitionResult{}, fmt.Errorf("%w: %s/%s", core.ErrEntityNotFound, req.EntityType, req.EntityID)
 		}
 		if existsErr != nil {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: check fsm instance existence: %w", existsErr)
+			return core.TransitionResult{}, fmt.Errorf("mysql: check fsm instance existence: %w", existsErr)
 		}
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("%w: expected %d for %s/%s", core.ErrVersionConflict, req.ExpectedVersion, req.EntityType, req.EntityID)
+		return core.TransitionResult{}, fmt.Errorf("%w: expected %d for %s/%s", core.ErrVersionConflict, req.ExpectedVersion, req.EntityType, req.EntityID)
 	}
 
 	var (
@@ -194,12 +195,12 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		WHERE entity_type = ? AND entity_id = ?
 	`, instancesTable)
 	if err := dbtx.QueryRowContext(ctx, selectQuery, req.EntityType, req.EntityID).Scan(&instMetaRaw, &createdAt); err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: reload fsm instance: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("mysql: reload fsm instance: %w", err)
 	}
 
 	instMetadata, err := unmarshalMetadata(instMetaRaw)
 	if err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: unmarshal instance metadata: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("mysql: unmarshal instance metadata: %w", err)
 	}
 
 	nextVersion := req.ExpectedVersion + 1
@@ -215,7 +216,7 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 
 	transMetaJSON, err := marshalMetadata(req.TransitionMetadata)
 	if err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: marshal transition metadata: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("mysql: marshal transition metadata: %w", err)
 	}
 
 	rec := core.TransitionRecord{
@@ -251,24 +252,28 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		transMetaJSON,
 		nowUTC,
 	); err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: insert fsm transition: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("mysql: insert fsm transition: %w", err)
 	}
 
 	if txHook != nil {
 		hookRec := rec
 		hookRec.Metadata = maps.Clone(rec.Metadata)
 		if err := txHook(hookCtx, hookRec); err != nil {
-			return core.Instance{}, core.TransitionRecord{}, err
+			return core.TransitionResult{}, err
 		}
 	}
 
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("mysql: commit transition tx: %w", err)
+			return core.TransitionResult{}, fmt.Errorf("mysql: commit transition tx: %w", err)
 		}
 	}
 
-	return inst, rec, nil
+	return core.TransitionResult{
+		Instance:  inst,
+		Record:    rec,
+		Committed: tx != nil,
+	}, nil
 }
 
 // Audit queries immutable transition audit records matching q.
@@ -299,10 +304,14 @@ func (s *FSMStore) Audit(ctx context.Context, q core.AuditQuery) ([]core.Transit
 	if q.Descending {
 		orderDir = "DESC"
 	}
+	orderBy := fmt.Sprintf("created_at %s, id %s", orderDir, orderDir)
+	if q.EntityType != "" && q.EntityID != "" {
+		orderBy = fmt.Sprintf("version %s", orderDir)
+	}
 
 	limit := q.Limit
 	if limit <= 0 {
-		limit = defaultAuditLimit
+		limit = DefaultAuditLimit
 	}
 	args = append(args, limit)
 
@@ -317,26 +326,25 @@ func (s *FSMStore) Audit(ctx context.Context, q core.AuditQuery) ([]core.Transit
 		       version, actor, reason, metadata, created_at
 		FROM %s
 		%s
-		ORDER BY version %s, created_at %s, id %s
+		ORDER BY %s
 		LIMIT ?%s
-	`, s.store.tableName("fsm_transitions"), whereClause, orderDir, orderDir, orderDir, offsetClause)
+	`, s.store.tableName("fsm_transitions"), whereClause, orderBy, offsetClause)
 
 	rows, err := s.store.txOrDB(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("mysql: query fsm audit: %w", err)
 	}
+	defer func() { _ = rows.Close() }()
 
 	var records []core.TransitionRecord
 	for rows.Next() {
 		rec, scanErr := scanTransitionRecord(rows)
 		if scanErr != nil {
-			_ = rows.Close()
 			return nil, fmt.Errorf("mysql: scan transition record: %w", scanErr)
 		}
 		records = append(records, rec)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return nil, fmt.Errorf("mysql: iterate transition records: %w", err)
 	}
 	if err := rows.Close(); err != nil {
@@ -383,12 +391,92 @@ func marshalMetadata(md map[string]string) ([]byte, error) {
 }
 
 func unmarshalMetadata(raw []byte) (map[string]string, error) {
-	if len(raw) == 0 {
+	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
 	var md map[string]string
 	if err := json.Unmarshal(raw, &md); err != nil {
 		return nil, err
 	}
+	if len(md) == 0 {
+		return nil, nil
+	}
 	return md, nil
+}
+
+// isDuplicateKeyError detects MySQL/MariaDB duplicate-key error 1062 (SQLSTATE 23000)
+// without importing a concrete database driver into the zero-dependency root module.
+func isDuplicateKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if checkDuplicateKeyNode(err) {
+		return true
+	}
+	if single := errors.Unwrap(err); single != nil && isDuplicateKeyError(single) {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if isDuplicateKeyError(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkDuplicateKeyNode(err error) bool {
+	rv := reflect.ValueOf(err)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() == reflect.Struct {
+		if num := rv.FieldByName("Number"); num.IsValid() {
+			switch num.Kind() {
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				if num.Uint() != 1062 {
+					return false
+				}
+				return matchesSQLState23000(rv.FieldByName("SQLState"))
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				if num.Int() != 1062 {
+					return false
+				}
+				return matchesSQLState23000(rv.FieldByName("SQLState"))
+			}
+		}
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "Error 1062 (23000):") ||
+		strings.HasPrefix(msg, "Error 1062:") ||
+		strings.Contains(msg, ": Error 1062 (23000):")
+}
+
+func matchesSQLState23000(field reflect.Value) bool {
+	if !field.IsValid() {
+		return true
+	}
+	switch field.Kind() {
+	case reflect.String:
+		s := field.String()
+		return s == "" || s == "23000"
+	case reflect.Array:
+		if field.Len() == 5 && field.Type().Elem().Kind() == reflect.Uint8 {
+			var buf [5]byte
+			allZero := true
+			for i := 0; i < 5; i++ {
+				b := byte(field.Index(i).Uint())
+				buf[i] = b
+				if b != 0 {
+					allZero = false
+				}
+			}
+			return allZero || string(buf[:]) == "23000"
+		}
+	}
+	return true
 }

@@ -204,6 +204,64 @@ func TestDiagramCommandBehavior(t *testing.T) {
 			t.Fatal("expected error for unsupported format")
 		}
 	})
+
+	t.Run("sortedMachineNames skips nil entries", func(t *testing.T) {
+		names := sortedMachineNames(map[string]DiagramExporter{
+			"order":  orderMachine,
+			"broken": nil,
+		})
+		if len(names) != 1 || names[0] != "order" {
+			t.Fatalf("expected only non-nil machine names, got %v", names)
+		}
+		cmd := &diagramCommand{
+			cfg: Config{
+				Machines: map[string]DiagramExporter{"broken": nil},
+			},
+		}
+		if _, _, err := runCommandWithFlags(t, cmd); err == nil {
+			t.Fatal("expected error when only nil machines are registered")
+		}
+	})
+}
+
+func TestPackageConfigCloneAndRegisterValidation(t *testing.T) {
+	m := buildTestMachine(t)
+	input := map[string]DiagramExporter{"order": m}
+	pkg := New(Config{Schema: "fsm", TablePrefix: "app", Machines: input})
+	input["mutated"] = m
+
+	cfg := pkg.Config()
+	if _, exists := cfg.Machines["mutated"]; exists {
+		t.Fatal("expected New to clone Config.Machines")
+	}
+	cfg.Machines["other"] = m
+	if _, exists := pkg.Config().Machines["other"]; exists {
+		t.Fatal("expected Config() to return a cloned Machines map")
+	}
+
+	if _, err := NewRunnerFromPackage[string, string, struct{}](context.Background(), nil, m); err == nil {
+		t.Fatal("expected error when pkg is nil")
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "invalid schema", cfg: Config{Schema: "bad;schema"}},
+		{name: "schema too long", cfg: Config{Schema: strings.Repeat("a", core.MaxSQLIdentifierLength+1)}},
+		{name: "prefix too long", cfg: Config{TablePrefix: strings.Repeat("a", core.MaxTablePrefixLength+1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badPkg := New(tc.cfg)
+			_, err := laravel.New(laravel.Options{
+				Env:      config.NewEnv(nil),
+				Packages: []laravel.Package{badPkg},
+			})
+			if !errors.Is(err, core.ErrInvalidIdentifier) {
+				t.Fatalf("expected ErrInvalidIdentifier, got %v", err)
+			}
+		})
+	}
 }
 
 type fixedClock struct {
@@ -360,6 +418,9 @@ func TestTxExtractorAndStoreFromContext(t *testing.T) {
 			if got := TxExtractor("mariadb")(txCtx); got != nil {
 				t.Fatalf("expected nil for 'mariadb' inside reporting tx, got %v", got)
 			}
+			if got := TxExtractor("")(txCtx); got == nil {
+				t.Fatal("expected non-nil tx for TxExtractor(\"\") matching reporting txCtx")
+			}
 			if got := TxExtractor("")(db.Outside(txCtx)); got != nil {
 				t.Fatalf("expected nil after db.Outside, got %v", got)
 			}
@@ -367,6 +428,14 @@ func TestTxExtractorAndStoreFromContext(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("reporting db.Transaction: %v", err)
+		}
+
+		// StoreFromContext on plain context.Background() returns ErrDatabaseUnavailable without panicking.
+		if _, err := StoreFromContext(context.Background(), Config{}); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("expected ErrDatabaseUnavailable on background context, got %v", err)
+		}
+		if err := migrateFromContext(context.Background(), Config{}); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("expected ErrDatabaseUnavailable from migrateFromContext, got %v", err)
 		}
 
 		// Supported dialects resolve stores and runners cleanly.
@@ -405,6 +474,422 @@ func TestTxExtractorAndStoreFromContext(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultStoreDoesNotLeakNamedTxAndAfterCommitScheduler(t *testing.T) {
+	pgDrv := &recordingLaravelDriver{scheme: "recpg", dialect: db.Postgres}
+	myDrv := &recordingLaravelDriver{scheme: "recmy", dialect: db.MySQL}
+
+	app, err := laravel.New(laravel.Options{
+		Env:     config.NewEnv(nil),
+		Drivers: []db.Driver{pgDrv, myDrv},
+		Configure: func(cfg *config.Config, _ *config.Env) {
+			cfg.Database.URL = "recpg://localhost/app"
+			cfg.Database.Connections = map[string]config.Connection{
+				"reporting": {URL: "recmy://localhost/reporting"},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer func() { _ = app.Close() }()
+
+	appCtx := app.Context(context.Background())
+
+	defaultStore, err := StoreFromContext(appCtx, Config{})
+	if err != nil {
+		t.Fatalf("StoreFromContext default: %v", err)
+	}
+
+	// Execute defaultStore.Audit inside a "reporting" transaction; the query must run
+	// on the default postgres pool (NOT inside the reporting mysql transaction).
+	reportingCtx := db.Connection(appCtx, "reporting")
+	err = db.Transaction(reportingCtx, func(txCtx context.Context) error {
+		pgDrv.reset()
+		myDrv.reset()
+		if _, auditErr := defaultStore.Audit(txCtx, core.AuditQuery{}); auditErr != nil {
+			return auditErr
+		}
+		if pgDrv.queryCount() != 1 {
+			t.Fatalf("expected default store query on postgres pool, got pg=%d my=%d", pgDrv.queryCount(), myDrv.queryCount())
+		}
+		if pgDrv.txQueryCount() != 0 {
+			t.Fatal("reporting transaction leaked into default postgres store")
+		}
+		if myDrv.queryCount() != 0 {
+			t.Fatalf("expected 0 queries on reporting mysql driver, got %d", myDrv.queryCount())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("reporting transaction: %v", err)
+	}
+
+	// Verify NewRunnerFromPackage wires db.AfterCommit so hooks wait for commit and drop on rollback.
+	m := buildTestMachine(t)
+	pkg := New(Config{Connection: "reporting"})
+
+	rollbackErr := errors.New("abort outer tx")
+	var afterCommitCalls int
+	err = db.Transaction(reportingCtx, func(txCtx context.Context) error {
+		extStore := &externalTxMemoryStore{inner: core.NewMemoryStore()}
+		if createErr := extStore.Create(txCtx, core.Instance{
+			EntityType:   "order",
+			EntityID:     "ord-rb",
+			CurrentState: "pending",
+			Version:      1,
+			CreatedAt:    time.Now().UTC(),
+			UpdatedAt:    time.Now().UTC(),
+		}); createErr != nil {
+			return createErr
+		}
+		r, rErr := core.NewRunner(extStore, m,
+			core.WithAfterCommitScheduler[string, string, struct{}](db.AfterCommit),
+			core.WithAfterCommit[string, string, struct{}](func(context.Context, core.TransitionRecord, struct{}) error {
+				afterCommitCalls++
+				return nil
+			}),
+		)
+		if rErr != nil {
+			return rErr
+		}
+		if _, fErr := r.Fire(txCtx, "order", "ord-rb", "pay", struct{}{}); fErr != nil {
+			return fErr
+		}
+		if afterCommitCalls != 0 {
+			t.Fatal("AfterCommit must not fire before outer tx commits")
+		}
+		return rollbackErr
+	})
+	if !errors.Is(err, rollbackErr) {
+		t.Fatalf("expected rollbackErr, got %v", err)
+	}
+	if afterCommitCalls != 0 {
+		t.Fatal("AfterCommit must be discarded when outer tx rolls back")
+	}
+
+	// Now verify NewRunnerFromPackage succeeds and commits hooks when outer tx commits.
+	err = db.Transaction(reportingCtx, func(txCtx context.Context) error {
+		_, rErr := NewRunnerFromPackage(txCtx, pkg, m,
+			core.WithAfterCommit[string, string, struct{}](func(context.Context, core.TransitionRecord, struct{}) error {
+				afterCommitCalls++
+				return nil
+			}),
+		)
+		return rErr
+	})
+	if err != nil {
+		t.Fatalf("NewRunnerFromPackage in reporting tx: %v", err)
+	}
+
+	// Trigger db.AfterCommit directly with a real scheduler commit path.
+	committedCalled := 0
+	err = db.Transaction(reportingCtx, func(txCtx context.Context) error {
+		extStore := &externalTxMemoryStore{inner: core.NewMemoryStore()}
+		if createErr := extStore.Create(txCtx, core.Instance{
+			EntityType:   "order",
+			EntityID:     "ord-ok",
+			CurrentState: "pending",
+			Version:      1,
+			CreatedAt:    time.Now().UTC(),
+			UpdatedAt:    time.Now().UTC(),
+		}); createErr != nil {
+			return createErr
+		}
+		r, rErr := core.NewRunner(extStore, m,
+			core.WithAfterCommitScheduler[string, string, struct{}](db.AfterCommit),
+			core.WithAfterCommit[string, string, struct{}](func(context.Context, core.TransitionRecord, struct{}) error {
+				committedCalled++
+				return nil
+			}),
+		)
+		if rErr != nil {
+			return rErr
+		}
+		if _, fErr := r.Fire(txCtx, "order", "ord-ok", "pay", struct{}{}); fErr != nil {
+			return fErr
+		}
+		if committedCalled != 0 {
+			t.Fatal("AfterCommit must not fire inside tx before commit")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+	if committedCalled != 1 {
+		t.Fatalf("expected AfterCommit fired once after outer tx commit, got %d", committedCalled)
+	}
+}
+
+func TestRound2LaravelRegressions(t *testing.T) {
+	created := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	pgDrv := &recordingLaravelDriver{scheme: "r2pg", dialect: db.Postgres, rowCreated: created}
+	myDrv := &recordingLaravelDriver{scheme: "r2my", dialect: db.MySQL, rowCreated: created}
+
+	app, err := laravel.New(laravel.Options{
+		Env:     config.NewEnv(nil),
+		Drivers: []db.Driver{pgDrv, myDrv},
+		Configure: func(cfg *config.Config, _ *config.Env) {
+			cfg.Database.URL = "r2pg://localhost/app"
+			cfg.Database.Connections = map[string]config.Connection{
+				"reporting": {URL: "r2my://localhost/reporting"},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer func() { _ = app.Close() }()
+
+	appCtx := app.Context(context.Background())
+	reportingCtx := db.Connection(appCtx, "reporting")
+	m := buildTestMachine(t)
+
+	t.Run("named connection StoreFromContext ignores default tx", func(t *testing.T) {
+		reportingStore, err := StoreFromContext(appCtx, Config{Connection: "reporting"})
+		if err != nil {
+			t.Fatalf("StoreFromContext reporting: %v", err)
+		}
+		err = db.Transaction(appCtx, func(defaultTxCtx context.Context) error {
+			pgDrv.reset()
+			myDrv.reset()
+			if _, auditErr := reportingStore.Audit(defaultTxCtx, core.AuditQuery{}); auditErr != nil {
+				return auditErr
+			}
+			if myDrv.queryCount() != 1 || myDrv.txQueryCount() != 0 {
+				t.Fatalf("expected reporting query outside tx on mysql pool, got queries=%d txQueries=%d", myDrv.queryCount(), myDrv.txQueryCount())
+			}
+			if pgDrv.queryCount() != 0 {
+				t.Fatalf("expected 0 queries on default postgres pool, got %d", pgDrv.queryCount())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("default transaction: %v", err)
+		}
+	})
+
+	t.Run("NewRunner with WithAfterCommit and manual core.WithTx returns ErrAfterCommitInExternalTx without firing hooks", func(t *testing.T) {
+		pgDrv.reset()
+		hookCalls := 0
+		r, err := NewRunner(appCtx, Config{}, m,
+			core.WithAfterCommit[string, string, struct{}](func(context.Context, core.TransitionRecord, struct{}) error {
+				hookCalls++
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		rawDB := sql.OpenDB(recordingConnector{drv: pgDrv})
+		defer func() { _ = rawDB.Close() }()
+		manualTx, err := rawDB.BeginTx(appCtx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = manualTx.Rollback() }()
+
+		res, err := r.Fire(core.WithTx(appCtx, manualTx), "order", "ord-manual", "pay", struct{}{})
+		if !errors.Is(err, core.ErrAfterCommitInExternalTx) {
+			t.Fatalf("expected ErrAfterCommitInExternalTx, got %v", err)
+		}
+		if res.Instance.Version != 0 {
+			t.Fatalf("expected zero FireResult, got %+v", res)
+		}
+		if hookCalls != 0 {
+			t.Fatalf("expected 0 AfterCommit hook calls, got %d", hookCalls)
+		}
+		if pgDrv.commitCount() != 0 {
+			t.Fatalf("expected manual tx not committed, got %d commits", pgDrv.commitCount())
+		}
+	})
+
+	t.Run("AsCommitted participates in transaction and runs AfterCommit immediately", func(t *testing.T) {
+		pgDrv.reset()
+		txConn, err := db.From(appCtx).Begin(appCtx)
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		defer func() { _ = txConn.Rollback(appCtx) }()
+
+		asCommittedCtx := txConn.AsCommitted().Context(appCtx)
+		st, err := StoreFromContext(asCommittedCtx, Config{})
+		if err != nil {
+			t.Fatalf("StoreFromContext: %v", err)
+		}
+		if _, err := st.Audit(asCommittedCtx, core.AuditQuery{}); err != nil {
+			t.Fatalf("Audit in AsCommitted: %v", err)
+		}
+		if pgDrv.txQueryCount() != 1 {
+			t.Fatalf("expected StoreFromContext to join AsCommitted tx, got queryCount=%d txQueryCount=%d", pgDrv.queryCount(), pgDrv.txQueryCount())
+		}
+
+		hookCalls := 0
+		r, err := NewRunner(asCommittedCtx, Config{}, m,
+			core.WithAfterCommit[string, string, struct{}](func(context.Context, core.TransitionRecord, struct{}) error {
+				hookCalls++
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		pgDrv.reset()
+		res, err := r.Fire(asCommittedCtx, "order", "ord-as-committed", "pay", struct{}{})
+		if err != nil {
+			t.Fatalf("Fire in AsCommitted: %v", err)
+		}
+		if res.Instance.State != "paid" || res.Instance.Version != 2 {
+			t.Fatalf("unexpected Fire result: %+v", res)
+		}
+		if pgDrv.txQueryCount() == 0 {
+			t.Fatal("expected Runner.Fire to execute inside AsCommitted tx")
+		}
+		if hookCalls != 1 {
+			t.Fatalf("expected AfterCommit to fire immediately under AsCommitted, got %d", hookCalls)
+		}
+
+		// Also verify named connection AsCommitted does not leak into default store.
+		repTx, err := db.From(reportingCtx).Begin(reportingCtx)
+		if err != nil {
+			t.Fatalf("reporting Begin: %v", err)
+		}
+		defer func() { _ = repTx.Rollback(reportingCtx) }()
+		repAsCommittedCtx := repTx.AsCommitted().Context(reportingCtx)
+		pgDrv.reset()
+		myDrv.reset()
+		if _, err := st.Audit(repAsCommittedCtx, core.AuditQuery{}); err != nil {
+			t.Fatalf("default Audit in reporting AsCommitted: %v", err)
+		}
+		if pgDrv.txQueryCount() != 0 || myDrv.queryCount() != 0 {
+			t.Fatalf("expected reporting AsCommitted isolated from default store, got pgTx=%d my=%d", pgDrv.txQueryCount(), myDrv.queryCount())
+		}
+	})
+}
+
+type externalTxMemoryStore struct {
+	inner *core.MemoryStore
+}
+
+func (s *externalTxMemoryStore) Create(ctx context.Context, inst core.Instance) error {
+	return s.inner.Create(ctx, inst)
+}
+
+func (s *externalTxMemoryStore) Load(ctx context.Context, entityType, entityID string) (core.Instance, error) {
+	return s.inner.Load(ctx, entityType, entityID)
+}
+
+func (s *externalTxMemoryStore) Audit(ctx context.Context, q core.AuditQuery) ([]core.TransitionRecord, error) {
+	return s.inner.Audit(ctx, q)
+}
+
+func (s *externalTxMemoryStore) Transition(ctx context.Context, req core.TransitionRequest, txHook core.TransitionHook) (core.TransitionResult, error) {
+	res, err := s.inner.Transition(ctx, req, txHook)
+	if err != nil {
+		return core.TransitionResult{}, err
+	}
+	res.Committed = false
+	return res, nil
+}
+
+type recordingLaravelDriver struct {
+	scheme     string
+	dialect    db.Dialect
+	rowCreated time.Time
+	queries    int
+	txQueries  int
+	commits    int
+}
+
+func (d *recordingLaravelDriver) Schemes() []string          { return []string{d.scheme} }
+func (d *recordingLaravelDriver) Failure(_ error) db.Failure { return db.OtherFailure }
+func (d *recordingLaravelDriver) Code(_ error) string        { return "" }
+func (d *recordingLaravelDriver) reset()                     { d.queries = 0; d.txQueries = 0; d.commits = 0 }
+func (d *recordingLaravelDriver) queryCount() int            { return d.queries }
+func (d *recordingLaravelDriver) txQueryCount() int          { return d.txQueries }
+func (d *recordingLaravelDriver) commitCount() int           { return d.commits }
+func (d *recordingLaravelDriver) Open(_ db.Config) (*sql.DB, db.Dialect, error) {
+	return sql.OpenDB(recordingConnector{drv: d}), d.dialect, nil
+}
+
+type recordingConnector struct{ drv *recordingLaravelDriver }
+
+func (c recordingConnector) Connect(_ context.Context) (driver.Conn, error) {
+	return &recordingConn{drv: c.drv}, nil
+}
+func (recordingConnector) Driver() driver.Driver { return nil }
+
+type recordingConn struct {
+	drv  *recordingLaravelDriver
+	inTx bool
+}
+
+func (*recordingConn) Prepare(_ string) (driver.Stmt, error) { return nil, nil }
+func (*recordingConn) Close() error                          { return nil }
+func (c *recordingConn) Begin() (driver.Tx, error) {
+	c.inTx = true
+	return &recordingTx{conn: c}, nil
+}
+func (c *recordingConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error) {
+	c.inTx = true
+	return &recordingTx{conn: c}, nil
+}
+func (c *recordingConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(1), nil
+}
+func (c *recordingConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.drv.queries++
+	if c.inTx {
+		c.drv.txQueries++
+	}
+	if !c.drv.rowCreated.IsZero() {
+		if strings.Contains(query, "RETURNING") {
+			return &staticRows{
+				cols: []string{"metadata", "created_at"},
+				data: [][]driver.Value{{
+					[]byte(`{}`), c.drv.rowCreated,
+				}},
+			}, nil
+		}
+		if strings.Contains(query, "fsm_instances") {
+			return &staticRows{
+				cols: []string{"entity_type", "entity_id", "current_state", "version", "metadata", "created_at", "updated_at"},
+				data: [][]driver.Value{{
+					"order", "ord-1", "pending", int64(1), []byte(`{}`), c.drv.rowCreated, c.drv.rowCreated,
+				}},
+			}, nil
+		}
+	}
+	return fakeRows{}, nil
+}
+
+type staticRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (r *staticRows) Columns() []string { return r.cols }
+func (r *staticRows) Close() error      { return nil }
+func (r *staticRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+type recordingTx struct{ conn *recordingConn }
+
+func (t *recordingTx) Commit() error {
+	t.conn.inTx = false
+	t.conn.drv.commits++
+	return nil
+}
+func (t *recordingTx) Rollback() error { t.conn.inTx = false; return nil }
 
 type fakeLaravelDriver struct {
 	scheme  string

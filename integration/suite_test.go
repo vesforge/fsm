@@ -74,7 +74,7 @@ func runFSMIntegrationSuite(
 		if err != nil {
 			t.Fatalf("Init: %v", err)
 		}
-		if inst.Version != 1 || inst.CurrentState != string(statePending) {
+		if inst.Version != 1 || inst.State != statePending {
 			t.Fatalf("unexpected initial instance: %+v", inst)
 		}
 		if inst.Metadata["tenant"] != "acme" {

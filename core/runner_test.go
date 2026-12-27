@@ -98,7 +98,7 @@ func TestRunnerLifecycleAndOptimisticLocking(t *testing.T) {
 	}
 	initMeta["tenant"] = "mutated"
 
-	if inst.Version != 1 || inst.CurrentState != "pending" || inst.Metadata["tenant"] != "acme" {
+	if inst.Version != 1 || inst.State != "pending" || inst.Metadata["tenant"] != "acme" {
 		t.Fatalf("unexpected initial instance: %+v", inst)
 	}
 
@@ -309,24 +309,407 @@ func TestMemoryStoreConcurrentOptimisticLocking(t *testing.T) {
 }
 
 func TestDBHelpers(t *testing.T) {
-	for _, valid := range []string{"", "public", "fsm_2026", "_private"} {
+	for _, valid := range []string{"", "public", "fsm_2026", "_private", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {
 		if err := core.ValidateSQLIdentifier(valid); err != nil {
-			t.Fatalf("expected valid identifier %q, got %v", valid, err)
+			t.Fatalf("expected valid identifier %q (len=%d), got %v", valid, len(valid), err)
 		}
 	}
-	for _, invalid := range []string{"123abc", "bad-name", "bad;drop", "a.b"} {
+	for _, invalid := range []string{"123abc", "bad-name", "bad;drop", "a.b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {
 		if err := core.ValidateSQLIdentifier(invalid); !errors.Is(err, core.ErrInvalidIdentifier) {
-			t.Fatalf("expected ErrInvalidIdentifier for %q, got %v", invalid, err)
+			t.Fatalf("expected ErrInvalidIdentifier for %q (len=%d), got %v", invalid, len(invalid), err)
 		}
+	}
+	if err := core.ValidateTablePrefix("12345678901234567890"); err == nil {
+		// Starts with digit, check letter-prefixed 20-byte prefix below.
+		t.Fatal("expected digit-leading prefix to fail")
+	}
+	if err := core.ValidateTablePrefix("a2345678901234567890"); err != nil {
+		t.Fatalf("expected 20-byte prefix to succeed, got %v", err)
+	}
+	if err := core.ValidateTablePrefix("a23456789012345678901"); !errors.Is(err, core.ErrInvalidIdentifier) {
+		t.Fatalf("expected 21-byte prefix to fail, got %v", err)
 	}
 
 	ctx := context.Background()
 	if tx, ok := core.TxFromContext(ctx); ok || tx != nil {
 		t.Fatalf("expected no tx in empty context, got %v, %v", tx, ok)
 	}
-	var dbtx core.DBTX = (*sql.DB)(nil)
-	ctxWithNil := core.WithTx(ctx, dbtx)
-	if tx, ok := core.TxFromContext(ctxWithNil); !ok || tx == nil {
-		t.Fatalf("expected non-nil interface value from context, got %v, %v", tx, ok)
+	if tx, ok := core.TxFromContext(context.TODO()); ok || tx != nil {
+		t.Fatalf("expected no tx in todo context, got %v, %v", tx, ok)
 	}
+
+	// Typed-nil DBTX must be rejected by both WithTx and TxFromContext.
+	var typedNil *sql.DB
+	ctxWithTypedNil := core.WithTx(ctx, typedNil)
+	if tx, ok := core.TxFromContext(ctxWithTypedNil); ok || tx != nil {
+		t.Fatalf("expected typed-nil DBTX rejected, got %v, %v", tx, ok)
+	}
+
+	// Valid non-nil DBTX is retained, and attaching typed-nil clears it.
+	validDB := &sql.DB{}
+	ctxWithValid := core.WithTx(ctx, validDB)
+	if tx, ok := core.TxFromContext(ctxWithValid); !ok || tx != validDB {
+		t.Fatalf("expected non-nil DBTX, got %v, %v", tx, ok)
+	}
+	clearedCtx := core.WithTx(ctxWithValid, typedNil)
+	if tx, ok := core.TxFromContext(clearedCtx); ok || tx != nil {
+		t.Fatalf("expected typed-nil WithTx to clear outer tx, got %v, %v", tx, ok)
+	}
+}
+
+func TestAfterCommitSemantics(t *testing.T) {
+	ctx := context.Background()
+	m := newOrderMachine(t, nil)
+
+	t.Run("error joins hooks and preserves committed FireResult", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		err1 := errors.New("webhook failed")
+		err2 := errors.New("metrics failed")
+
+		r, err := core.NewRunner(store, m,
+			core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error { return err1 }),
+			core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error { return err2 }),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "ord-ac-1"); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		res, err := r.Fire(ctx, "order", "ord-ac-1", "pay", 10)
+		if !errors.Is(err, core.ErrAfterCommit) || !errors.Is(err, err1) || !errors.Is(err, err2) {
+			t.Fatalf("expected ErrAfterCommit joining err1 and err2, got %v", err)
+		}
+		if res.Instance.State != "paid" || res.Instance.Version != 2 || res.Transition.Version != 2 {
+			t.Fatalf("expected committed FireResult preserved, got %+v", res)
+		}
+	})
+
+	t.Run("external tx without scheduler returns ErrAfterCommitInExternalTx", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		called := false
+		r, err := core.NewRunner(store, m,
+			core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error {
+				called = true
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "ord-ac-2"); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		extCtx := core.WithTx(ctx, &sql.DB{})
+		res, err := r.Fire(extCtx, "order", "ord-ac-2", "pay", 10)
+		if !errors.Is(err, core.ErrAfterCommitInExternalTx) {
+			t.Fatalf("expected ErrAfterCommitInExternalTx, got %v", err)
+		}
+		if called {
+			t.Fatal("AfterCommit must not fire prematurely in external tx")
+		}
+		if res.Instance.Version != 0 {
+			t.Fatalf("expected zero FireResult on ErrAfterCommitInExternalTx, got %+v", res)
+		}
+		loaded, loadErr := r.Load(ctx, "order", "ord-ac-2")
+		if loadErr != nil || loaded.State != "pending" || loaded.Version != 1 {
+			t.Fatalf("expected pre-transition state pending@v1 after fail-fast ErrAfterCommitInExternalTx, got %+v, err=%v", loaded, loadErr)
+		}
+	})
+
+	t.Run("external tx scheduler error returns zero FireResult wrapped with ErrAfterCommit", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		schedErr := errors.New("scheduler unavailable")
+		r, err := core.NewRunner(store, m,
+			core.WithAfterCommitScheduler[string, string, int](func(context.Context, func(context.Context) error) error {
+				return schedErr
+			}),
+			core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error {
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "ord-ac-sched-err"); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		extCtx := core.WithTx(ctx, &sql.DB{})
+		res, err := r.Fire(extCtx, "order", "ord-ac-sched-err", "pay", 10)
+		if !errors.Is(err, core.ErrAfterCommit) || !errors.Is(err, schedErr) {
+			t.Fatalf("expected ErrAfterCommit wrapping schedErr, got %v", err)
+		}
+		if res.Instance.Version != 0 {
+			t.Fatalf("expected zero FireResult when scheduler fails in external tx, got %+v", res)
+		}
+	})
+
+	t.Run("external tx with scheduler defers hooks until commit", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		var deferred []func(context.Context) error
+		called := false
+
+		r, err := core.NewRunner(store, m,
+			core.WithAfterCommitScheduler[string, string, int](func(_ context.Context, run func(context.Context) error) error {
+				deferred = append(deferred, run)
+				return nil
+			}),
+			core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error {
+				called = true
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "ord-ac-3"); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		extCtx := core.WithTx(ctx, &sql.DB{})
+		res, err := r.Fire(extCtx, "order", "ord-ac-3", "pay", 10)
+		if err != nil {
+			t.Fatalf("Fire: %v", err)
+		}
+		if res.Instance.State != "paid" || res.Instance.Version != 2 {
+			t.Fatalf("unexpected FireResult: %+v", res)
+		}
+		if called || len(deferred) != 1 {
+			t.Fatalf("expected 1 deferred callback and 0 immediate calls, got called=%v deferred=%d", called, len(deferred))
+		}
+		if err := deferred[0](ctx); err != nil {
+			t.Fatalf("deferred run failed: %v", err)
+		}
+		if !called {
+			t.Fatal("expected deferred callback to execute AfterCommit hook")
+		}
+	})
+}
+
+func TestMemoryStoreConcurrentHooksAndReadYourOwnWrites(t *testing.T) {
+	store := core.NewMemoryStore()
+	var actionCalls atomic.Int32
+	var txHookCalls atomic.Int32
+
+	m, err := core.NewBuilder[string, string, int]().
+		Initial("pending").
+		Final("paid").
+		Transition("pending", "pay", "paid", core.WithAction("act", func(context.Context, core.TransitionContext[string, string, int]) error {
+			actionCalls.Add(1)
+			time.Sleep(10 * time.Millisecond)
+			return nil
+		})).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	r, err := core.NewRunner(store, m,
+		core.WithOnTransitionTx[string, string, int](func(ctx context.Context, rec core.TransitionRecord, _ int) error {
+			txHookCalls.Add(1)
+			loaded, loadErr := store.Load(ctx, rec.EntityType, rec.EntityID)
+			if loadErr != nil {
+				return loadErr
+			}
+			if loaded.CurrentState != "paid" || loaded.Version != 2 {
+				t.Errorf("expected read-your-own-writes paid@v2 inside txHook, got %+v", loaded)
+			}
+			recs, auditErr := store.Audit(ctx, core.AuditQuery{EntityType: rec.EntityType, EntityID: rec.EntityID})
+			if auditErr != nil {
+				return auditErr
+			}
+			if len(recs) != 1 || recs[0].ID != rec.ID {
+				t.Errorf("expected appended audit record visible inside txHook, got %+v", recs)
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := r.Init(ctx, "order", "ryow-1"); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	var wins, conflicts atomic.Int32
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, fireErr := r.Fire(ctx, "order", "ryow-1", "pay", 1, core.WithExpectedVersion(1))
+			if fireErr == nil {
+				wins.Add(1)
+			} else if errors.Is(fireErr, core.ErrVersionConflict) {
+				conflicts.Add(1)
+			} else {
+				t.Errorf("unexpected error: %v", fireErr)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if wins.Load() != 1 || conflicts.Load() != workers-1 {
+		t.Fatalf("expected 1 win and %d conflicts, got %d and %d", workers-1, wins.Load(), conflicts.Load())
+	}
+	if actionCalls.Load() != 1 || txHookCalls.Load() != 1 {
+		t.Fatalf("expected Action and OnTransitionTx called exactly once, got action=%d txHook=%d", actionCalls.Load(), txHookCalls.Load())
+	}
+}
+
+func TestMemoryStoreAuditLimitAndMultiEntityOrdering(t *testing.T) {
+	store := core.NewMemoryStore()
+	m := newOrderMachine(t, nil)
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	clk := &fixedClock{now: base}
+
+	r, err := core.NewRunner(store, m, core.WithRunnerClock[string, string, int](clk))
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	ctx := context.Background()
+
+	// Create 120 transitions across two entities to verify DefaultAuditLimit=100 and created_at ordering.
+	for i := 0; i < 60; i++ {
+		id := "e1-" + string(rune('a'+(i%26))) + "-" + time.Duration(i).String()
+		if _, err := r.Init(ctx, "order", id); err != nil {
+			t.Fatalf("Init %s: %v", id, err)
+		}
+		if _, err := r.Fire(ctx, "order", id, "pay", 1); err != nil {
+			t.Fatalf("Fire pay %s: %v", id, err)
+		}
+		if _, err := r.Fire(ctx, "order", id, "ship", 1); err != nil {
+			t.Fatalf("Fire ship %s: %v", id, err)
+		}
+	}
+
+	allDefault, err := r.Audit(ctx, "order", "")
+	if err != nil {
+		t.Fatalf("Audit default: %v", err)
+	}
+	if len(allDefault) != core.DefaultAuditLimit {
+		t.Fatalf("expected DefaultAuditLimit=%d records, got %d", core.DefaultAuditLimit, len(allDefault))
+	}
+	for i := 1; i < len(allDefault); i++ {
+		prev, cur := allDefault[i-1], allDefault[i]
+		if cur.CreatedAt.Before(prev.CreatedAt) || (cur.CreatedAt.Equal(prev.CreatedAt) && cur.ID < prev.ID) {
+			t.Fatalf("multi-entity audit not ordered by (created_at, id) ASC at %d: %+v vs %+v", i, prev, cur)
+		}
+	}
+
+	descDefault, err := r.Audit(ctx, "", "", core.WithAuditDescending(true))
+	if err != nil {
+		t.Fatalf("Audit desc: %v", err)
+	}
+	if len(descDefault) != core.DefaultAuditLimit {
+		t.Fatalf("expected DefaultAuditLimit=%d desc records, got %d", core.DefaultAuditLimit, len(descDefault))
+	}
+	for i := 1; i < len(descDefault); i++ {
+		prev, cur := descDefault[i-1], descDefault[i]
+		if cur.CreatedAt.After(prev.CreatedAt) || (cur.CreatedAt.Equal(prev.CreatedAt) && cur.ID > prev.ID) {
+			t.Fatalf("multi-entity audit not ordered by (created_at, id) DESC at %d: %+v vs %+v", i, prev, cur)
+		}
+	}
+}
+
+func TestMemoryStorePanicRollbackFromStateAndZeroValue(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("zero-value MemoryStore works without panic", func(t *testing.T) {
+		var store core.MemoryStore
+		now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+		if err := store.Create(ctx, core.Instance{
+			EntityType:   "order",
+			EntityID:     "zero-1",
+			CurrentState: "pending",
+			Version:      1,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}); err != nil {
+			t.Fatalf("Create on zero-value MemoryStore: %v", err)
+		}
+		inst, err := store.Load(ctx, "order", "zero-1")
+		if err != nil || inst.CurrentState != "pending" || inst.Version != 1 {
+			t.Fatalf("Load on zero-value MemoryStore: %+v, err=%v", inst, err)
+		}
+	})
+
+	t.Run("FromState mismatch returns ErrVersionConflict", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+		if err := store.Create(ctx, core.Instance{
+			EntityType:   "order",
+			EntityID:     "fs-1",
+			CurrentState: "pending",
+			Version:      1,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_, err := store.Transition(ctx, core.TransitionRequest{
+			TransitionID:    "tr-mismatch",
+			EntityType:      "order",
+			EntityID:        "fs-1",
+			FromState:       "paid",
+			Event:           "ship",
+			ToState:         "shipped",
+			ExpectedVersion: 1,
+			Now:             now,
+		}, nil)
+		if !errors.Is(err, core.ErrVersionConflict) {
+			t.Fatalf("expected ErrVersionConflict on FromState mismatch, got %v", err)
+		}
+		inst, loadErr := store.Load(ctx, "order", "fs-1")
+		if loadErr != nil || inst.CurrentState != "pending" || inst.Version != 1 {
+			t.Fatalf("expected instance unchanged after FromState mismatch, got %+v, err=%v", inst, loadErr)
+		}
+		recs, auditErr := store.Audit(ctx, core.AuditQuery{EntityType: "order", EntityID: "fs-1"})
+		if auditErr != nil || len(recs) != 0 {
+			t.Fatalf("expected 0 audit records after FromState mismatch, got %d, err=%v", len(recs), auditErr)
+		}
+	})
+
+	t.Run("panicking txHook rolls back instance and audit record before re-panicking", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		m := newOrderMachine(t, nil)
+		r, err := core.NewRunner(store, m,
+			core.WithOnTransitionTx[string, string, int](func(context.Context, core.TransitionRecord, int) error {
+				panic("boom inside txHook")
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "panic-1"); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _ = r.Fire(ctx, "order", "panic-1", "pay", 10)
+		}()
+		if recovered != "boom inside txHook" {
+			t.Fatalf("expected panic re-raised, got %v", recovered)
+		}
+
+		inst, loadErr := r.Load(ctx, "order", "panic-1")
+		if loadErr != nil || inst.State != "pending" || inst.Version != 1 {
+			t.Fatalf("expected rollback to pending@v1 after txHook panic, got %+v, err=%v", inst, loadErr)
+		}
+		recs, auditErr := r.Audit(ctx, "order", "panic-1")
+		if auditErr != nil || len(recs) != 0 {
+			t.Fatalf("expected 0 audit records after txHook panic, got %d, err=%v", len(recs), auditErr)
+		}
+	})
 }

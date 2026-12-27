@@ -14,7 +14,7 @@ Deterministic, type-safe **Finite State Machine** engine with transactional pers
 | --- | --- |
 | `core` | Generic `Builder`, `Machine`, `Runner`, `Mermaid()`/`DOT()` export, `DBTX`/`WithTx`, `Store` interface, and `MemoryStore` |
 | `store/postgres` | PostgreSQL `database/sql` store (`UPDATE ... RETURNING`, schema/prefix options, `Migrate`) |
-| `store/mysql` | MySQL 8+ `database/sql` store (`INSERT IGNORE`, optimistic lock update, prefix option, `Migrate`) |
+| `store/mysql` | MySQL 8+ and MariaDB 10.6+ `database/sql` store (plain `INSERT` + Error 1062 duplicate check, optimistic lock update, prefix option, `Migrate`) |
 | `migrations` | Embedded PostgreSQL and MySQL DDL (`//go:embed`) |
 | `laravel` | Thin `go.laravel.com v0.7.0` adapter sub-module (`laravel.Package`, `fsm:diagram`, `fsm:audit`) |
 | `integration` | Real PostgreSQL 16 (`pgx/v5`) & MySQL 8.4 (`go-sql-driver/mysql`) integration test suite |
@@ -54,11 +54,13 @@ res, err := runner.Fire(ctx, "order", "ord-1001", "pay", OrderData{Amount: 500},
 )
 ```
 
-For MySQL 8+, swap in `mysql.New(sqlDB, mysql.WithTablePrefix("orders"))`.
+For MySQL 8+ or MariaDB 10.6+, swap in `mysql.New(sqlDB, mysql.WithTablePrefix("orders"))`. Always configure the MySQL/MariaDB DSN with `?parseTime=true&loc=UTC` so `DATETIME(6)` columns scan into UTC `time.Time` values.
+
+> **Note:** `Runner.Init` persists the initial state without invoking `OnEnter` hooks. When multiple guarded transitions share `(from, event)`, they are evaluated in registration order and the first matching transition wins. Non-final sink states (states with no outgoing transitions) are permitted.
 
 ## Roadmap
 
-- **v0.1.0 (Pre-release)**: Generic `Machine[S, E, C]`, `Builder` validation, transactional `Runner` with optimistic locking, immutable `fsm_transitions` audit log, Mermaid/DOT diagram export, `store/postgres` & `store/mysql`, embedded migrations, `laravel/` sub-module (`go.laravel.com v0.7.0`), and real Postgres 16 & MySQL 8.4 CI integration suite.
+- **v0.1.0 (Pre-release)**: Generic `Machine[S, E, C]`, `Builder` validation, transactional `Runner` with optimistic locking, immutable `fsm_transitions` audit log, Mermaid/DOT diagram export, `store/postgres` & `store/mysql` (MySQL 8+ / MariaDB 10.6+), embedded migrations, `laravel/` sub-module (`go.laravel.com v0.7.0`), and real Postgres 16 & MySQL 8.4 CI integration suite.
 
 ## License
 

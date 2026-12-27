@@ -2,6 +2,8 @@ package fsm
 
 import (
 	"context"
+	"errors"
+	"maps"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
@@ -33,6 +35,14 @@ type Config struct {
 	Machines map[string]DiagramExporter
 }
 
+func cloneConfig(cfg Config) Config {
+	out := cfg
+	if cfg.Machines != nil {
+		out.Machines = maps.Clone(cfg.Machines)
+	}
+	return out
+}
+
 var _ laravel.Package = (*Package)(nil)
 
 // Package integrates vesforge/fsm with a Laravel Go application.
@@ -41,13 +51,28 @@ type Package struct {
 }
 
 // New creates a Laravel Go Package ready to register in laravel.Options.Packages.
+// The Machines map in cfg is cloned so subsequent caller mutations cannot affect the package.
 func New(cfg Config) *Package {
-	return &Package{cfg: cfg}
+	return &Package{cfg: cloneConfig(cfg)}
 }
 
-// Register wires embedded schema migrations and FSM CLI commands into app.
+// Config returns a copy of the package configuration with a cloned Machines map.
+func (p *Package) Config() Config {
+	if p == nil {
+		return Config{}
+	}
+	return cloneConfig(p.cfg)
+}
+
+// Register validates SQL identifiers and wires embedded schema migrations and FSM CLI commands into app.
 func (p *Package) Register(app *laravel.Registrar) error {
-	cfg := p.cfg
+	cfg := p.Config()
+	if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
+		return err
+	}
+	if err := core.ValidateTablePrefix(cfg.TablePrefix); err != nil {
+		return err
+	}
 	app.Migrations(db.Migration{
 		Name:          migrationName,
 		NoTransaction: true,
@@ -65,15 +90,41 @@ func (p *Package) Register(app *laravel.Registrar) error {
 // Store returns a dialect-matched core.Store using the database connection or
 // active transaction carried by ctx.
 func (p *Package) Store(ctx context.Context) (core.Store, error) {
-	return StoreFromContext(ctx, p.cfg)
+	return StoreFromContext(ctx, p.Config())
 }
 
 // NewRunner constructs a transactional core.Runner bound to the database
 // connection or active transaction carried by ctx.
+// It automatically prepends a pool-scoped after-commit scheduler backed by
+// db.AfterCommit so AfterCommit hooks defer until the outermost Laravel Go
+// transaction on the same connection commits, and return
+// core.ErrAfterCommitInExternalTx when called inside a manual core.WithTx or
+// an unrelated connection transaction.
 func NewRunner[S comparable, E comparable, C any](ctx context.Context, cfg Config, m *core.Machine[S, E, C], opts ...core.RunnerOption[S, E, C]) (*core.Runner[S, E, C], error) {
-	st, err := StoreFromContext(ctx, cfg)
+	st, baseConn, err := storeAndConnFromContext(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return core.NewRunner(st, m, opts...)
+	scheduler := func(callCtx context.Context, run func(context.Context) error) error {
+		if _, inTx := core.TxFromContext(callCtx); inTx {
+			return core.ErrAfterCommitInExternalTx
+		}
+		callConn, err := safeResolveDB(callCtx, cfg.Connection)
+		if err != nil || callConn == nil || !callConn.InTransaction() || callConn.Pool() != baseConn.Pool() {
+			return core.ErrAfterCommitInExternalTx
+		}
+		return db.AfterCommit(callConn.Context(callCtx), run)
+	}
+	allOpts := make([]core.RunnerOption[S, E, C], 0, len(opts)+1)
+	allOpts = append(allOpts, core.WithAfterCommitScheduler[S, E, C](scheduler))
+	allOpts = append(allOpts, opts...)
+	return core.NewRunner(st, m, allOpts...)
+}
+
+// NewRunnerFromPackage constructs a transactional core.Runner using pkg's configuration.
+func NewRunnerFromPackage[S comparable, E comparable, C any](ctx context.Context, pkg *Package, m *core.Machine[S, E, C], opts ...core.RunnerOption[S, E, C]) (*core.Runner[S, E, C], error) {
+	if pkg == nil {
+		return nil, errors.New("fsm/laravel: package is required")
+	}
+	return NewRunner(ctx, pkg.Config(), m, opts...)
 }

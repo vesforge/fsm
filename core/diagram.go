@@ -54,7 +54,7 @@ func (m *Machine[S, E, C]) Mermaid() string {
 
 	for _, name := range aliases {
 		b.WriteString("    state \"")
-		b.WriteString(escapeDiagramText(name))
+		b.WriteString(escapeMermaidAlias(name))
 		b.WriteString("\" as ")
 		b.WriteString(stateIDs[name])
 		b.WriteByte('\n')
@@ -86,10 +86,22 @@ func (m *Machine[S, E, C]) Mermaid() string {
 func (m *Machine[S, E, C]) DOT() string {
 	var b strings.Builder
 
+	startNode := "__start"
+	for suffix := 2; ; suffix++ {
+		if _, exists := m.nameToState[startNode]; !exists {
+			break
+		}
+		startNode = fmt.Sprintf("__start_%d", suffix)
+	}
+
 	b.WriteString("digraph fsm {\n")
 	b.WriteString("  rankdir=LR;\n")
-	b.WriteString("  __start [shape=point, width=0.15];\n")
-	b.WriteString("  __start -> \"")
+	b.WriteString("  ")
+	b.WriteString(startNode)
+	b.WriteString(" [shape=point, width=0.15];\n")
+	b.WriteString("  ")
+	b.WriteString(startNode)
+	b.WriteString(" -> \"")
 	b.WriteString(escapeDiagramText(m.stateNames[m.initial]))
 	b.WriteString("\";\n")
 
@@ -166,8 +178,19 @@ func (e diagramEdge) label() string {
 	return e.eventName + " [" + e.guardSummary + "]"
 }
 
+var mermaidReserved = map[string]bool{
+	"end":       true,
+	"state":     true,
+	"note":      true,
+	"direction": true,
+	"class":     true,
+	"classdef":  true,
+	"style":     true,
+	"click":     true,
+}
+
 func isMermaidIdent(s string) bool {
-	if s == "" {
+	if s == "" || mermaidReserved[strings.ToLower(s)] {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -207,7 +230,10 @@ func sanitizeMermaidID(s string) string {
 	}
 	out := strings.Trim(b.String(), "_")
 	if out == "" {
-		return "state"
+		return "s_state"
+	}
+	if mermaidReserved[strings.ToLower(out)] {
+		return "s_" + out
 	}
 	if out[0] >= '0' && out[0] <= '9' {
 		return "s_" + out
@@ -226,12 +252,36 @@ func escapeDiagramText(s string) string {
 	return replacer.Replace(s)
 }
 
+func escapeMermaidAlias(s string) string {
+	replacer := strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+		"\n", `\n`,
+		"\r", `\r`,
+		"\t", `\t`,
+		"-->", `--&#62;`,
+		"%%", `&#37;&#37;`,
+		";", `&#59;`,
+		":", `&#58;`,
+		"<", `&lt;`,
+		">", `&gt;`,
+	)
+	return replacer.Replace(s)
+}
+
 func escapeMermaidLabel(s string) string {
 	replacer := strings.NewReplacer(
 		"\r\n", " ",
 		"\n", " ",
 		"\r", " ",
 		"\t", " ",
+		"-->", `--&#62;`,
+		"%%", `&#37;&#37;`,
+		";", `&#59;`,
+		`"`, `&quot;`,
+		":", `&#58;`,
+		"<", `&lt;`,
+		">", `&gt;`,
 	)
 	return replacer.Replace(s)
 }

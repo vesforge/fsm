@@ -12,9 +12,13 @@ import (
 	"github.com/vesforge/fsm/store/postgres"
 )
 
-// ErrUnsupportedDialect is returned when the configured database dialect
-// is not supported by vesforge/fsm (supported: postgres, mysql, mariadb).
-var ErrUnsupportedDialect = errors.New("fsm/laravel: unsupported database dialect")
+var (
+	// ErrUnsupportedDialect is returned when the configured database dialect
+	// is not supported by vesforge/fsm (supported: postgres, mysql, mariadb).
+	ErrUnsupportedDialect = errors.New("fsm/laravel: unsupported database dialect")
+	// ErrDatabaseUnavailable is returned when ctx does not carry a usable Laravel Go database connection.
+	ErrDatabaseUnavailable = errors.New("fsm/laravel: database connection is unavailable in context")
+)
 
 func resolveDB(ctx context.Context, connection string) *db.DB {
 	if connection != "" {
@@ -23,41 +27,60 @@ func resolveDB(ctx context.Context, connection string) *db.DB {
 	return db.From(ctx)
 }
 
-func safeResolveDB(ctx context.Context, connection string) (conn *db.DB) {
+func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err error) {
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
 			conn = nil
+			err = fmt.Errorf("%w: %v", ErrDatabaseUnavailable, r)
 		}
 	}()
-	return resolveDB(ctx, connection)
+	conn = resolveDB(ctx, connection)
+	if conn == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	return conn, nil
 }
 
 // TxExtractor returns a core.TxExtractor that reads the active transaction from
 // go.laravel.com/db contexts. When ctx carries no active transaction on the
 // configured connection, it returns nil so the store falls back to its *sql.DB pool.
+//
+// When connection is empty, TxExtractor binds to whichever active transaction is
+// carried by ctx. Callers mixing multiple database connections should use
+// StoreFromContext, which binds extraction to the resolved connection pool.
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
 		if tx, ok := core.TxFromContext(ctx); ok {
 			return tx
 		}
-		if !db.InTransaction(ctx) {
-			return nil
-		}
-		conn := safeResolveDB(ctx, connection)
-		if conn == nil || !conn.InTransaction() {
+		conn, err := safeResolveDB(ctx, connection)
+		if err != nil || conn == nil || !conn.InTransaction() {
 			return nil
 		}
 		return conn
 	}
 }
 
-// StoreFromContext builds a dialect-matched core.Store from the go.laravel.com/db
-// connection in ctx.
-func StoreFromContext(ctx context.Context, cfg Config) (core.Store, error) {
-	conn := resolveDB(ctx, cfg.Connection)
-	extractor := TxExtractor(cfg.Connection)
+func storeAndConnFromContext(ctx context.Context, cfg Config) (core.Store, *db.DB, error) {
+	baseConn, err := safeResolveDB(ctx, cfg.Connection)
+	if err != nil {
+		return nil, nil, err
+	}
+	extractor := func(callCtx context.Context) core.DBTX {
+		if tx, ok := core.TxFromContext(callCtx); ok {
+			return tx
+		}
+		callConn, err := safeResolveDB(callCtx, cfg.Connection)
+		if err != nil || callConn == nil || !callConn.InTransaction() {
+			return nil
+		}
+		if callConn.Pool() != baseConn.Pool() {
+			return nil
+		}
+		return callConn
+	}
 
-	switch conn.Dialect() {
+	switch baseConn.Dialect() {
 	case db.Postgres:
 		opts := []postgres.Option{
 			postgres.WithTxExtractor(extractor),
@@ -68,11 +91,11 @@ func StoreFromContext(ctx context.Context, cfg Config) (core.Store, error) {
 		if cfg.TablePrefix != "" {
 			opts = append(opts, postgres.WithTablePrefix(cfg.TablePrefix))
 		}
-		st, err := postgres.New(conn.Pool(), opts...)
+		st, err := postgres.New(baseConn.Pool(), opts...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return st.FSM(), nil
+		return st.FSM(), baseConn, nil
 
 	case db.MySQL, db.MariaDB:
 		opts := []mysql.Option{
@@ -81,19 +104,30 @@ func StoreFromContext(ctx context.Context, cfg Config) (core.Store, error) {
 		if cfg.TablePrefix != "" {
 			opts = append(opts, mysql.WithTablePrefix(cfg.TablePrefix))
 		}
-		st, err := mysql.New(conn.Pool(), opts...)
+		st, err := mysql.New(baseConn.Pool(), opts...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return st.FSM(), nil
+		return st.FSM(), baseConn, nil
 
 	default:
-		return nil, fmt.Errorf("%w: %v", ErrUnsupportedDialect, conn.Dialect())
+		return nil, nil, fmt.Errorf("%w: %v", ErrUnsupportedDialect, baseConn.Dialect())
 	}
 }
 
+// StoreFromContext builds a dialect-matched core.Store from the go.laravel.com/db
+// connection in ctx. Its transaction extractor is bound to the resolved connection pool
+// so transactions on other named connections never leak into it.
+func StoreFromContext(ctx context.Context, cfg Config) (core.Store, error) {
+	st, _, err := storeAndConnFromContext(ctx, cfg)
+	return st, err
+}
+
 func migrateFromContext(ctx context.Context, cfg Config) error {
-	conn := resolveDB(ctx, cfg.Connection)
+	conn, err := safeResolveDB(ctx, cfg.Connection)
+	if err != nil {
+		return err
+	}
 	switch conn.Dialect() {
 	case db.Postgres:
 		var opts []postgres.Option

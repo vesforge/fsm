@@ -23,6 +23,8 @@ var (
 	_ laravel.Command = (*auditCommand)(nil)
 )
 
+// diagramCommand implements fsm:diagram. go.laravel.com shallow-copies each registered
+// Command struct before binding Flags and calling Run, isolating flag state per invocation.
 type diagramCommand struct {
 	cfg     Config
 	machine string
@@ -41,11 +43,11 @@ func (cmd *diagramCommand) Flags(flags *flag.FlagSet) {
 }
 
 func (cmd *diagramCommand) Run(_ context.Context, c *console.Console) error {
-	if len(cmd.cfg.Machines) == 0 {
+	names := sortedMachineNames(cmd.cfg.Machines)
+	if len(names) == 0 {
 		return errors.New("fsm/laravel: no machines registered in Config.Machines")
 	}
 
-	names := sortedMachineNames(cmd.cfg.Machines)
 	target := strings.TrimSpace(cmd.machine)
 	if target == "" {
 		if len(names) == 1 {
@@ -76,13 +78,18 @@ func (cmd *diagramCommand) Run(_ context.Context, c *console.Console) error {
 
 func sortedMachineNames(machines map[string]DiagramExporter) []string {
 	names := make([]string, 0, len(machines))
-	for name := range machines {
+	for name, exporter := range machines {
+		if exporter == nil {
+			continue
+		}
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	return names
 }
 
+// auditCommand implements fsm:audit. go.laravel.com shallow-copies each registered
+// Command struct before binding Flags and calling Run, isolating flag state per invocation.
 type auditCommand struct {
 	cfg           Config
 	entityType    string

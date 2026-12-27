@@ -8,10 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `core`: Zero-dependency generic `Machine[S, E, C]`, `Builder` graph validator (reachability, final-state invariants, guard disambiguation, injective names), `Runner[S, E, C]` with optimistic locking (`WHERE version = ...`), immutable `fsm_transitions` audit log, `OnTransitionTx` / `AfterCommit` hooks, deterministic `Mermaid()` / `DOT()` export, `DBTX`/`WithTx` context helpers, and thread-safe `MemoryStore`.
-- `migrations`: Embedded PostgreSQL and MySQL DDL (`PostgresFS`, `MySQLFS`).
-- `store/postgres`: PostgreSQL `database/sql` store with `UPDATE ... RETURNING`, `WithSchema`, `WithTablePrefix`, `WithTxExtractor`, and `Migrate`.
-- `store/mysql`: MySQL 8+ `database/sql` store with `INSERT IGNORE`, optimistic lock updates, `WithTablePrefix`, `WithTxExtractor`, and statement-split `Migrate`.
-- `laravel`: Independent `github.com/vesforge/fsm/laravel` sub-module targeting `go.laravel.com v0.7.0` with `laravel.Package` registration, embedded `db.Migration`, `db.From(ctx)` transaction bridge, and `fsm:diagram` / `fsm:audit` CLI commands.
+- `core`: Zero-dependency generic `Machine[S, E, C]`, `Builder` graph validator (reachability, final-state invariants, guard disambiguation, injective names), `Runner[S, E, C]` with optimistic locking (`WHERE version = ...`), immutable `fsm_transitions` audit log, `OnTransitionTx` / `AfterCommit` hooks with `WithAfterCommitScheduler`, `TransitionResult` / `TransitionHook` / `ErrAfterCommit` / `ErrAfterCommitInExternalTx`, `DefaultAuditLimit`, `MaxSQLIdentifierLength` / `MaxTablePrefixLength` / `ValidateTablePrefix`, deterministic `Mermaid()` / `DOT()` export, `DBTX`/`WithTx` context helpers, and thread-safe `MemoryStore`.
+- `migrations`: Embedded PostgreSQL and MySQL DDL (`PostgresFS`, `MySQLFS`) with `(entity_type, created_at, id)` and `(created_at, id)` transition audit indexes.
+- `store/postgres`: PostgreSQL `database/sql` store with quoted identifiers, comment/string/dollar-quote-aware statement splitting in `Migrate`, `UPDATE ... RETURNING` with `current_state` check, `WithSchema`, `WithTablePrefix`, `WithTxExtractor`, and `DefaultAuditLimit`.
+- `store/mysql`: MySQL 8+ and MariaDB 10.6+ `database/sql` store with quoted identifiers, plain `INSERT` + duplicate-key error 1062 detection (preserving strict length/JSON validation), optimistic lock updates with `current_state` check, `WithTablePrefix`, `WithTxExtractor`, `DefaultAuditLimit`, and comment/string-literal-aware statement-split `Migrate`.
+- `laravel`: Independent `github.com/vesforge/fsm/laravel` sub-module targeting `go.laravel.com v0.7.0` with `laravel.Package` registration, cloned `Config()`, `NewRunnerFromPackage`, automatic `db.AfterCommit` scheduling, safe `ErrDatabaseUnavailable` handling, pool-scoped transaction extraction (`Within`), embedded `db.Migration`, and `fsm:diagram` / `fsm:audit` CLI commands.
 - `integration`: Real PostgreSQL 16 (`pgx/v5`) and MySQL 8.4 (`go-sql-driver/mysql`) integration test suite verifying initialization conflicts, transaction rollback/commit, 10-goroutine optimistic locking concurrency, transactional hooks, and audit ordering/filtering.
 - Repository hygiene and CI gates: `.gitattributes`, `.editorconfig`, `.golangci.yml`, `CONTRIBUTING.md`, `SECURITY.md`, `golangci-lint`, `govulncheck`, weekly `go.laravel.com@latest` compatibility workflow, Postgres/MySQL service containers in CI, and Dependabot configuration.
+
+### Changed
+- `core`: Renamed stateless `Machine.Fire` return type from `TransitionResult[S, E]` to `StepResult[S, E]` so `core.TransitionResult` represents the `Store.Transition` outcome (`Instance`, `Record`, `Committed`).
+- `core`: `Runner.Init` now returns `(Stateful[S], error)` to match `Load` and `Fire`.
+- `core`: `WithTx` and `TxFromContext` now reject typed-nil `DBTX` interfaces; `ValidateSQLIdentifier` enforces max 63 bytes and `ValidateTablePrefix` enforces max 20 bytes; `generateMonotonicID` clamps negative timestamps and adds a mutex-guarded sub-millisecond counter.
+- `core`: `MemoryStore.Transition` serializes per entity key with rollback snapshots so only the winning goroutine runs `txHook` and hooks observe read-your-own-writes.
+- `core`: `Mermaid()` rejects/aliases reserved keywords, uses `s_state` fallback, and escapes `;`, `%%`, `"`, `:`, `-->`, `<`, `>` in aliases and labels; `DOT()` avoids `__start` state name collisions.
+- `store/postgres`, `store/mysql`, `core`: Aligned `Audit` ordering (`version` when both `EntityType` and `EntityID` are set, `created_at, id` when `EntityID` is empty) and `DefaultAuditLimit = 100`.
+- `laravel`, `integration`: Updated `golang.org/x/net` and `golang.org/x/crypto` dependencies for security fixes.

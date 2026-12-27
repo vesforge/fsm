@@ -28,4 +28,7 @@ CREATE TABLE IF NOT EXISTS fsm_transitions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_fsm_transitions_entity_created
-    ON fsm_transitions (entity_type, entity_id, created_at, id);
+    ON fsm_transitions (entity_type, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_fsm_transitions_created
+    ON fsm_transitions (created_at, id);

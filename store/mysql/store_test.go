@@ -137,15 +137,18 @@ func TestNewValidationAndTablePrefix(t *testing.T) {
 	if _, err := New(db, WithTablePrefix("bad-prefix")); !errors.Is(err, core.ErrInvalidIdentifier) {
 		t.Fatalf("expected ErrInvalidIdentifier, got %v", err)
 	}
+	if _, err := New(db, WithTablePrefix("a23456789012345678901")); !errors.Is(err, core.ErrInvalidIdentifier) {
+		t.Fatalf("expected ErrInvalidIdentifier for >20 byte prefix, got %v", err)
+	}
 
 	store, err := New(db, WithTablePrefix("orders"))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if got := store.tableName("fsm_instances"); got != "orders_fsm_instances" {
+	if got := store.tableName("fsm_instances"); got != "`orders_fsm_instances`" {
 		t.Fatalf("unexpected tableName: %s", got)
 	}
-	if got := store.tableName("fsm_transitions"); got != "orders_fsm_transitions" {
+	if got := store.tableName("fsm_transitions"); got != "`orders_fsm_transitions`" {
 		t.Fatalf("unexpected tableName: %s", got)
 	}
 
@@ -153,7 +156,7 @@ func TestNewValidationAndTablePrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New with underscore: %v", err)
 	}
-	if got := storeWithUnderscore.tableName("fsm_instances"); got != "orders_fsm_instances" {
+	if got := storeWithUnderscore.tableName("fsm_instances"); got != "`orders_fsm_instances`" {
 		t.Fatalf("unexpected tableName with trailing underscore: %s", got)
 	}
 }
@@ -203,11 +206,14 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		if len(state.queries) != 2 {
 			t.Fatalf("expected 2 separate DDL statements, got %d", len(state.queries))
 		}
-		if !strings.Contains(state.queries[0].query, "EXISTS orders_fsm_instances ") {
+		if !strings.Contains(state.queries[0].query, "EXISTS `orders_fsm_instances` ") {
 			t.Fatalf("expected prefixed fsm_instances table, got: %s", state.queries[0].query)
 		}
-		if !strings.Contains(state.queries[1].query, "EXISTS orders_fsm_transitions ") {
+		if !strings.Contains(state.queries[1].query, "EXISTS `orders_fsm_transitions` ") {
 			t.Fatalf("expected prefixed fsm_transitions table, got: %s", state.queries[1].query)
+		}
+		if !strings.Contains(state.queries[1].query, "`orders_idx_fsm_transitions_created`") {
+			t.Fatalf("expected prefixed created index, got: %s", state.queries[1].query)
 		}
 	})
 
@@ -225,13 +231,37 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		if len(state.queries) != 2 {
 			t.Fatalf("expected 2 separate DDL statements, got %d", len(state.queries))
 		}
-		if !strings.Contains(state.queries[0].query, "EXISTS fsm_instances ") {
+		if !strings.Contains(state.queries[0].query, "EXISTS `fsm_instances` ") {
 			t.Fatalf("expected fsm_instances table, got: %s", state.queries[0].query)
 		}
-		if !strings.Contains(state.queries[1].query, "EXISTS fsm_transitions ") {
+		if !strings.Contains(state.queries[1].query, "EXISTS `fsm_transitions` ") {
 			t.Fatalf("expected fsm_transitions table, got: %s", state.queries[1].query)
 		}
 	})
+
+	t.Run("comment and quote aware splitter", func(t *testing.T) {
+		stmts := splitStatements(`
+			-- comment ; ignored
+			# hash comment ; ignored
+			/* block ; comment */
+			SELECT 'a;b''c\;d' AS ` + "`col;name`" + `;
+			SELECT "x;y" FROM t;
+			-- trailing only
+		`)
+		if len(stmts) != 2 {
+			t.Fatalf("expected 2 split statements, got %d: %#v", len(stmts), stmts)
+		}
+	})
+}
+
+type fakeMySQLError struct {
+	Number   uint16
+	SQLState [5]byte
+	Message  string
+}
+
+func (e *fakeMySQLError) Error() string {
+	return "Error " + string(rune('0')) + ": " + e.Message
 }
 
 func TestFSMCreateAndConflict(t *testing.T) {
@@ -239,14 +269,21 @@ func TestFSMCreateAndConflict(t *testing.T) {
 	calls := 0
 	state := &mockDBState{
 		execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-			if !strings.Contains(query, "INSERT IGNORE INTO") {
-				t.Fatalf("expected INSERT IGNORE INTO, got: %s", query)
+			if strings.Contains(query, "INSERT IGNORE") {
+				t.Fatalf("must use plain INSERT instead of INSERT IGNORE: %s", query)
+			}
+			if !strings.Contains(query, "INSERT INTO `fsm_instances`") {
+				t.Fatalf("expected quoted INSERT INTO `fsm_instances`, got: %s", query)
 			}
 			calls++
-			if calls == 1 {
+			switch calls {
+			case 1:
 				return driver.RowsAffected(1), nil
+			case 2:
+				return nil, &fakeMySQLError{Number: 1062, SQLState: [5]byte{'2', '3', '0', '0', '0'}, Message: "Duplicate entry"}
+			default:
+				return nil, &fakeMySQLError{Number: 1406, SQLState: [5]byte{'2', '2', '0', '0', '1'}, Message: "Data too long"}
 			}
-			return driver.RowsAffected(0), nil
 		},
 	}
 
@@ -282,7 +319,23 @@ func TestFSMCreateAndConflict(t *testing.T) {
 
 	err = fsm.Create(context.Background(), inst)
 	if !errors.Is(err, core.ErrEntityAlreadyExists) {
-		t.Fatalf("expected ErrEntityAlreadyExists, got %v", err)
+		t.Fatalf("expected ErrEntityAlreadyExists on 1062, got %v", err)
+	}
+
+	// Non-1062 validation errors (e.g., 1406 Data too long) must NOT be mapped to ErrEntityAlreadyExists.
+	err = fsm.Create(context.Background(), inst)
+	if err == nil || errors.Is(err, core.ErrEntityAlreadyExists) {
+		t.Fatalf("expected strict validation error propagated, got %v", err)
+	}
+
+	// Non-1062 structured error whose message embeds ": Error 1062 (23000):" must NOT match.
+	spoofed := &fakeMySQLError{
+		Number:   1406,
+		SQLState: [5]byte{'2', '2', '0', '0', '1'},
+		Message:  "wrapped detail: Error 1062 (23000): Duplicate entry",
+	}
+	if isDuplicateKeyError(spoofed) {
+		t.Fatalf("expected non-1062 structured error not to match duplicate key: %v", spoofed)
 	}
 }
 
@@ -296,7 +349,7 @@ func TestFSMLoad(t *testing.T) {
 				if !inTx {
 					t.Fatal("expected Load to run inside context tx")
 				}
-				if !strings.Contains(query, "FROM fsm_instances") {
+				if !strings.Contains(query, "FROM `fsm_instances`") {
 					t.Fatalf("unexpected query: %s", query)
 				}
 				return &mockRows{
@@ -357,12 +410,15 @@ func TestFSMTransition(t *testing.T) {
 				if !inTx {
 					t.Fatalf("expected query to run in tx: %s", query)
 				}
-				if strings.Contains(query, "UPDATE fsm_instances") {
+				if strings.Contains(query, "UPDATE `fsm_instances`") {
 					if strings.Contains(query, "metadata = ?") {
 						t.Fatalf("did not expect metadata update when UpdateInstanceMetadata is false: %s", query)
 					}
-					if len(args) != 5 {
-						t.Fatalf("expected 5 args for update without metadata, got %d", len(args))
+					if !strings.Contains(query, "AND current_state = ?") {
+						t.Fatalf("expected current_state check in UPDATE: %s", query)
+					}
+					if len(args) != 6 {
+						t.Fatalf("expected 6 args for update without metadata, got %d", len(args))
 					}
 				}
 				return driver.RowsAffected(1), nil
@@ -384,7 +440,7 @@ func TestFSMTransition(t *testing.T) {
 		var hookCalled bool
 		var hookHasTx bool
 		var hookRec core.TransitionRecord
-		inst, rec, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
+		trRes, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
 			TransitionID:       "tr-1",
 			EntityType:         "order",
 			EntityID:           "ord-1",
@@ -405,6 +461,10 @@ func TestFSMTransition(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Transition: %v", err)
 		}
+		if !trRes.Committed {
+			t.Fatal("expected Committed=true for owned tx")
+		}
+		inst, rec := trRes.Instance, trRes.Record
 		if !hookCalled || !hookHasTx {
 			t.Fatalf("expected txHook called with tx in ctx, called=%v hasTx=%v", hookCalled, hookHasTx)
 		}
@@ -423,9 +483,9 @@ func TestFSMTransition(t *testing.T) {
 		var sawMetadataUpdate bool
 		state := &mockDBState{
 			execFn: func(query string, args []driver.NamedValue, _ bool) (driver.Result, error) {
-				if strings.Contains(query, "UPDATE fsm_instances") {
-					if !strings.Contains(query, "metadata = ?") || len(args) != 6 {
-						t.Fatalf("expected metadata update with 6 args, got %d args in %s", len(args), query)
+				if strings.Contains(query, "UPDATE `fsm_instances`") {
+					if !strings.Contains(query, "metadata = ?") || !strings.Contains(query, "AND current_state = ?") || len(args) != 7 {
+						t.Fatalf("expected metadata update + current_state check with 7 args, got %d args in %s", len(args), query)
 					}
 					sawMetadataUpdate = true
 				}
@@ -442,7 +502,7 @@ func TestFSMTransition(t *testing.T) {
 		db := newMockSQLDB(t, state)
 		store, _ := New(db)
 
-		inst, _, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
+		trRes, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
 			TransitionID:           "tr-2",
 			EntityType:             "order",
 			EntityID:               "ord-1",
@@ -457,6 +517,7 @@ func TestFSMTransition(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Transition: %v", err)
 		}
+		inst := trRes.Instance
 		if !sawMetadataUpdate {
 			t.Fatal("expected UPDATE to include metadata = ?")
 		}
@@ -488,7 +549,7 @@ func TestFSMTransition(t *testing.T) {
 		store, _ := New(db)
 
 		var hookCalled bool
-		_, _, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
+		_, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
 			TransitionID:    "tr-conflict",
 			EntityType:      "order",
 			EntityID:        "ord-1",
@@ -526,7 +587,7 @@ func TestFSMTransition(t *testing.T) {
 		store, _ := New(db)
 
 		var hookCalled bool
-		_, _, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
+		_, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
 			TransitionID:    "tr-missing",
 			EntityType:      "order",
 			EntityID:        "ord-missing",
@@ -567,7 +628,7 @@ func TestFSMTransition(t *testing.T) {
 		db := newMockSQLDB(t, state)
 		store, _ := New(db)
 
-		_, _, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
+		_, err := store.FSM().Transition(context.Background(), core.TransitionRequest{
 			TransitionID:    "tr-hook-err",
 			EntityType:      "order",
 			EntityID:        "ord-1",
@@ -615,7 +676,7 @@ func TestFSMTransition(t *testing.T) {
 		}
 
 		var hookCtxHasTx bool
-		_, _, err = store.FSM().Transition(core.WithTx(context.Background(), extTx), core.TransitionRequest{
+		trRes, err := store.FSM().Transition(core.WithTx(context.Background(), extTx), core.TransitionRequest{
 			TransitionID:    "tr-ext",
 			EntityType:      "order",
 			EntityID:        "ord-1",
@@ -625,11 +686,15 @@ func TestFSMTransition(t *testing.T) {
 			ExpectedVersion: 1,
 			Now:             now,
 		}, func(ctx context.Context, _ core.TransitionRecord) error {
-			_, hookCtxHasTx = core.TxFromContext(ctx)
+			gotTx, ok := core.TxFromContext(ctx)
+			hookCtxHasTx = ok && gotTx == extTx
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("Transition: %v", err)
+		}
+		if trRes.Committed {
+			t.Fatal("expected Committed=false for external tx")
 		}
 		if !hookCtxHasTx {
 			t.Fatal("expected hookCtx to retain external tx")
@@ -653,14 +718,14 @@ func TestFSMAudit(t *testing.T) {
 				if strings.Contains(query, "WHERE") {
 					t.Fatalf("did not expect WHERE clause: %s", query)
 				}
-				if !strings.Contains(query, "ORDER BY version ASC, created_at ASC, id ASC") {
-					t.Fatalf("expected ASC ordering, got: %s", query)
+				if !strings.Contains(query, "ORDER BY created_at ASC, id ASC") {
+					t.Fatalf("expected created_at ASC, id ASC ordering, got: %s", query)
 				}
 				if !strings.Contains(query, "LIMIT ?") || strings.Contains(query, "OFFSET ?") {
 					t.Fatalf("expected LIMIT without OFFSET, got: %s", query)
 				}
-				if len(args) != 1 || args[0].Value != int64(defaultAuditLimit) {
-					t.Fatalf("expected default limit %d, got %+v", defaultAuditLimit, args)
+				if len(args) != 1 || args[0].Value != int64(DefaultAuditLimit) {
+					t.Fatalf("expected default limit %d, got %+v", DefaultAuditLimit, args)
 				}
 				return &mockRows{cols: cols}, nil
 			},
@@ -687,8 +752,8 @@ func TestFSMAudit(t *testing.T) {
 				if !strings.Contains(query, "WHERE entity_type = ? AND entity_id = ? AND version > ?") {
 					t.Fatalf("unexpected WHERE clause: %s", query)
 				}
-				if !strings.Contains(query, "ORDER BY version DESC, created_at DESC, id DESC") {
-					t.Fatalf("expected DESC ordering, got: %s", query)
+				if !strings.Contains(query, "ORDER BY version DESC") {
+					t.Fatalf("expected version DESC ordering, got: %s", query)
 				}
 				if !strings.Contains(query, "LIMIT ? OFFSET ?") {
 					t.Fatalf("expected LIMIT and OFFSET, got: %s", query)

@@ -23,5 +23,6 @@ CREATE TABLE IF NOT EXISTS fsm_transitions (
     metadata    JSON NOT NULL,
     created_at  DATETIME(6) NOT NULL,
     UNIQUE KEY uq_fsm_transitions_entity_version (entity_type, entity_id, version),
-    INDEX idx_fsm_transitions_entity_created (entity_type, entity_id, created_at, id)
+    INDEX idx_fsm_transitions_entity_created (entity_type, created_at, id),
+    INDEX idx_fsm_transitions_created (created_at, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

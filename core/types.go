@@ -66,7 +66,14 @@ var (
 	ErrEmptyEntityType = errors.New("fsm: entity type is required")
 	// ErrEmptyEntityID is returned when an empty entity ID is passed to Runner.
 	ErrEmptyEntityID = errors.New("fsm: entity id is required")
+	// ErrAfterCommit is returned when one or more AfterCommit hooks fail after the transition has already committed.
+	ErrAfterCommit = errors.New("fsm: after-commit hook failed")
+	// ErrAfterCommitInExternalTx is returned when AfterCommit hooks are registered during an external transaction without a scheduler.
+	ErrAfterCommitInExternalTx = errors.New("fsm: after-commit hooks require a scheduler when participating in an external transaction")
 )
+
+// DefaultAuditLimit is the default maximum number of records returned by Audit when Limit <= 0.
+const DefaultAuditLimit = 100
 
 // ValidationError aggregates one or more validation failures from Builder.Validate or Builder.Build.
 type ValidationError struct {
@@ -148,16 +155,26 @@ type AuditQuery struct {
 	Descending   bool
 }
 
+// TransitionHook runs inside the active transaction after the state update and audit insert.
+type TransitionHook func(ctx context.Context, rec TransitionRecord) error
+
+// TransitionResult contains the persisted instance, audit record, and whether the store committed its own transaction.
+type TransitionResult struct {
+	Instance  Instance
+	Record    TransitionRecord
+	Committed bool
+}
+
 // Store persists entity state instances and immutable transition audit logs.
 type Store interface {
 	Create(ctx context.Context, inst Instance) error
 	Load(ctx context.Context, entityType, entityID string) (Instance, error)
-	Transition(ctx context.Context, req TransitionRequest, txHook func(ctx context.Context, rec TransitionRecord) error) (Instance, TransitionRecord, error)
+	Transition(ctx context.Context, req TransitionRequest, txHook TransitionHook) (TransitionResult, error)
 	Audit(ctx context.Context, q AuditQuery) ([]TransitionRecord, error)
 }
 
 func cloneMetadata(src map[string]string) map[string]string {
-	if src == nil {
+	if len(src) == 0 {
 		return nil
 	}
 	return maps.Clone(src)

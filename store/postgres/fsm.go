@@ -15,7 +15,8 @@ import (
 
 var _ core.Store = (*FSMStore)(nil)
 
-const defaultAuditLimit = 100
+// DefaultAuditLimit is the default maximum number of audit records returned when AuditQuery.Limit <= 0.
+const DefaultAuditLimit = core.DefaultAuditLimit
 
 // FSMStore implements core.Store for PostgreSQL.
 type FSMStore struct {
@@ -97,7 +98,7 @@ func (f *FSMStore) Load(ctx context.Context, entityType, entityID string) (core.
 
 // Transition atomically updates the instance state and version, inserts an immutable audit record,
 // and invokes txHook inside the active transaction.
-func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook func(ctx context.Context, rec core.TransitionRecord) error) (core.Instance, core.TransitionRecord, error) {
+func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook core.TransitionHook) (core.TransitionResult, error) {
 	activeTx := f.store.txOrNil(ctx)
 	var (
 		dbtx    core.DBTX
@@ -107,7 +108,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 	if activeTx == nil {
 		tx, err := f.store.db.BeginTx(ctx, nil)
 		if err != nil {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: begin transition tx: %w", err)
+			return core.TransitionResult{}, fmt.Errorf("postgres: begin transition tx: %w", err)
 		}
 		ownedTx = tx
 		defer func() { _ = ownedTx.Rollback() }()
@@ -115,7 +116,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		hookCtx = core.WithTx(ctx, tx)
 	} else {
 		dbtx = activeTx
-		hookCtx = ctx
+		hookCtx = core.WithTx(ctx, activeTx)
 	}
 
 	nowUTC := req.Now.UTC()
@@ -129,7 +130,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 	if req.UpdateInstanceMetadata {
 		instMetaJSON, err := marshalMetadata(req.InstanceMetadata)
 		if err != nil {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: marshal instance metadata: %w", err)
+			return core.TransitionResult{}, fmt.Errorf("postgres: marshal instance metadata: %w", err)
 		}
 		query := fmt.Sprintf(`
 			UPDATE %s
@@ -137,7 +138,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			    version = version + 1,
 			    updated_at = $2,
 			    metadata = $3::jsonb
-			WHERE entity_type = $4 AND entity_id = $5 AND version = $6
+			WHERE entity_type = $4 AND entity_id = $5 AND version = $6 AND current_state = $7
 			RETURNING metadata, created_at
 		`, instancesTable)
 		updateErr = dbtx.QueryRowContext(ctx, query,
@@ -147,6 +148,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			req.EntityType,
 			req.EntityID,
 			req.ExpectedVersion,
+			req.FromState,
 		).Scan(&metaRaw, &createdAt)
 	} else {
 		query := fmt.Sprintf(`
@@ -154,7 +156,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			SET current_state = $1,
 			    version = version + 1,
 			    updated_at = $2
-			WHERE entity_type = $3 AND entity_id = $4 AND version = $5
+			WHERE entity_type = $3 AND entity_id = $4 AND version = $5 AND current_state = $6
 			RETURNING metadata, created_at
 		`, instancesTable)
 		updateErr = dbtx.QueryRowContext(ctx, query,
@@ -163,6 +165,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			req.EntityType,
 			req.EntityID,
 			req.ExpectedVersion,
+			req.FromState,
 		).Scan(&metaRaw, &createdAt)
 	}
 
@@ -172,19 +175,19 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			checkQuery := fmt.Sprintf(`SELECT 1 FROM %s WHERE entity_type = $1 AND entity_id = $2`, instancesTable)
 			checkErr := dbtx.QueryRowContext(ctx, checkQuery, req.EntityType, req.EntityID).Scan(&exists)
 			if errors.Is(checkErr, sql.ErrNoRows) {
-				return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("%w: %s/%s", core.ErrEntityNotFound, req.EntityType, req.EntityID)
+				return core.TransitionResult{}, fmt.Errorf("%w: %s/%s", core.ErrEntityNotFound, req.EntityType, req.EntityID)
 			}
 			if checkErr != nil {
-				return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: check fsm instance existence: %w", checkErr)
+				return core.TransitionResult{}, fmt.Errorf("postgres: check fsm instance existence: %w", checkErr)
 			}
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("%w: %s/%s expected version %d", core.ErrVersionConflict, req.EntityType, req.EntityID, req.ExpectedVersion)
+			return core.TransitionResult{}, fmt.Errorf("%w: %s/%s expected version %d", core.ErrVersionConflict, req.EntityType, req.EntityID, req.ExpectedVersion)
 		}
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: update fsm instance: %w", updateErr)
+		return core.TransitionResult{}, fmt.Errorf("postgres: update fsm instance: %w", updateErr)
 	}
 
 	instMetadata, err := unmarshalMetadata(metaRaw)
 	if err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: unmarshal updated instance metadata: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("postgres: unmarshal updated instance metadata: %w", err)
 	}
 
 	nextVersion := req.ExpectedVersion + 1
@@ -200,7 +203,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 
 	transMetaJSON, err := marshalMetadata(req.TransitionMetadata)
 	if err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: marshal transition metadata: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("postgres: marshal transition metadata: %w", err)
 	}
 
 	insertQuery := fmt.Sprintf(`
@@ -223,7 +226,7 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		transMetaJSON,
 		nowUTC,
 	); err != nil {
-		return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: insert transition record: %w", err)
+		return core.TransitionResult{}, fmt.Errorf("postgres: insert transition record: %w", err)
 	}
 
 	rec := core.TransitionRecord{
@@ -244,17 +247,21 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		hookRec := rec
 		hookRec.Metadata = maps.Clone(rec.Metadata)
 		if err := txHook(hookCtx, hookRec); err != nil {
-			return core.Instance{}, core.TransitionRecord{}, err
+			return core.TransitionResult{}, err
 		}
 	}
 
 	if ownedTx != nil {
 		if err := ownedTx.Commit(); err != nil {
-			return core.Instance{}, core.TransitionRecord{}, fmt.Errorf("postgres: commit transition tx: %w", err)
+			return core.TransitionResult{}, fmt.Errorf("postgres: commit transition tx: %w", err)
 		}
 	}
 
-	return updatedInst, rec, nil
+	return core.TransitionResult{
+		Instance:  updatedInst,
+		Record:    rec,
+		Committed: ownedTx != nil,
+	}, nil
 }
 
 // Audit queries immutable transition audit records matching q.
@@ -294,11 +301,15 @@ func (f *FSMStore) Audit(ctx context.Context, q core.AuditQuery) ([]core.Transit
 	if q.Descending {
 		dir = "DESC"
 	}
-	fmt.Fprintf(&b, " ORDER BY version %s, created_at %s, id %s", dir, dir, dir)
+	if q.EntityType != "" && q.EntityID != "" {
+		fmt.Fprintf(&b, " ORDER BY version %s", dir)
+	} else {
+		fmt.Fprintf(&b, " ORDER BY created_at %s, id %s", dir, dir)
+	}
 
 	limit := q.Limit
 	if limit <= 0 {
-		limit = defaultAuditLimit
+		limit = DefaultAuditLimit
 	}
 	b.WriteString(" LIMIT ")
 	b.WriteString(nextArg(limit))
@@ -371,6 +382,9 @@ func unmarshalMetadata(raw []byte) (map[string]string, error) {
 	var md map[string]string
 	if err := json.Unmarshal(raw, &md); err != nil {
 		return nil, err
+	}
+	if len(md) == 0 {
+		return nil, nil
 	}
 	return md, nil
 }

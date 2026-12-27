@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -30,12 +32,24 @@ func WithOnTransitionTx[S comparable, E comparable, C any](fn func(ctx context.C
 	}
 }
 
-// WithAfterCommit registers a hook executed after Store.Transition returns without error.
+// WithAfterCommit registers a hook executed after the transition commits.
+// When Store.Transition commits its own transaction, hooks run immediately and any errors
+// are joined with ErrAfterCommit while still returning the committed FireResult.
+// When participating in an external transaction (Committed == false), hooks are deferred
+// via WithAfterCommitScheduler; if no scheduler is configured, Fire returns ErrAfterCommitInExternalTx.
 func WithAfterCommit[S comparable, E comparable, C any](fn func(ctx context.Context, rec TransitionRecord, data C) error) RunnerOption[S, E, C] {
 	return func(r *Runner[S, E, C]) {
 		if fn != nil {
 			r.afterCommit = append(r.afterCommit, fn)
 		}
+	}
+}
+
+// WithAfterCommitScheduler registers a scheduler used to defer AfterCommit hooks
+// when Store.Transition participates in an external transaction (Committed == false).
+func WithAfterCommitScheduler[S comparable, E comparable, C any](fn func(ctx context.Context, run func(context.Context) error) error) RunnerOption[S, E, C] {
+	return func(r *Runner[S, E, C]) {
+		r.afterCommitScheduler = fn
 	}
 }
 
@@ -164,11 +178,12 @@ type FireResult[S comparable, E comparable] struct {
 
 // Runner orchestrates validated state transitions against a persistent Store.
 type Runner[S comparable, E comparable, C any] struct {
-	store          Store
-	machine        *Machine[S, E, C]
-	clock          Clock
-	onTransitionTx []func(ctx context.Context, rec TransitionRecord, data C) error
-	afterCommit    []func(ctx context.Context, rec TransitionRecord, data C) error
+	store                Store
+	machine              *Machine[S, E, C]
+	clock                Clock
+	onTransitionTx       []func(ctx context.Context, rec TransitionRecord, data C) error
+	afterCommit          []func(ctx context.Context, rec TransitionRecord, data C) error
+	afterCommitScheduler func(ctx context.Context, run func(context.Context) error) error
 }
 
 // NewRunner constructs a transactional Runner bound to store and machine.
@@ -193,12 +208,13 @@ func NewRunner[S comparable, E comparable, C any](store Store, machine *Machine[
 }
 
 // Init creates a new entity instance at the machine's initial state with version 1.
-func (r *Runner[S, E, C]) Init(ctx context.Context, entityType, entityID string, opts ...InitOption) (Instance, error) {
+// Init persists the initial state without invoking OnEnter hooks.
+func (r *Runner[S, E, C]) Init(ctx context.Context, entityType, entityID string, opts ...InitOption) (Stateful[S], error) {
 	if entityType == "" {
-		return Instance{}, ErrEmptyEntityType
+		return Stateful[S]{}, ErrEmptyEntityType
 	}
 	if entityID == "" {
-		return Instance{}, ErrEmptyEntityID
+		return Stateful[S]{}, ErrEmptyEntityID
 	}
 
 	var cfg initOptions
@@ -208,20 +224,29 @@ func (r *Runner[S, E, C]) Init(ctx context.Context, entityType, entityID string,
 		}
 	}
 
+	initialState := r.machine.InitialState()
 	now := r.clock.Now().UTC()
 	inst := Instance{
 		EntityType:   entityType,
 		EntityID:     entityID,
-		CurrentState: r.machine.StateName(r.machine.InitialState()),
+		CurrentState: r.machine.StateName(initialState),
 		Version:      1,
 		Metadata:     cloneMetadata(cfg.metadata),
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
 	if err := r.store.Create(ctx, inst); err != nil {
-		return Instance{}, err
+		return Stateful[S]{}, err
 	}
-	return inst, nil
+	return Stateful[S]{
+		EntityType: inst.EntityType,
+		EntityID:   inst.EntityID,
+		State:      initialState,
+		Version:    inst.Version,
+		Metadata:   cloneMetadata(inst.Metadata),
+		CreatedAt:  inst.CreatedAt,
+		UpdatedAt:  inst.UpdatedAt,
+	}, nil
 }
 
 // Load retrieves an entity instance and parses its current state using the machine definition.
@@ -266,6 +291,12 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
+		}
+	}
+
+	if len(r.afterCommit) > 0 && r.afterCommitScheduler == nil {
+		if _, inTx := TxFromContext(ctx); inTx {
+			return FireResult[S, E]{}, ErrAfterCommitInExternalTx
 		}
 	}
 
@@ -326,33 +357,60 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		return nil
 	}
 
-	updatedInst, rec, err := r.store.Transition(ctx, req, txHook)
+	trRes, err := r.store.Transition(ctx, req, txHook)
 	if err != nil {
 		return FireResult[S, E]{}, err
 	}
 
-	for _, hook := range r.afterCommit {
-		if err := hook(ctx, rec, data); err != nil {
-			return FireResult[S, E]{}, err
-		}
-	}
-
-	return FireResult[S, E]{
+	fireResult := FireResult[S, E]{
 		Instance: Stateful[S]{
-			EntityType: updatedInst.EntityType,
-			EntityID:   updatedInst.EntityID,
+			EntityType: trRes.Instance.EntityType,
+			EntityID:   trRes.Instance.EntityID,
 			State:      plan.To,
-			Version:    updatedInst.Version,
-			Metadata:   cloneMetadata(updatedInst.Metadata),
-			CreatedAt:  updatedInst.CreatedAt,
-			UpdatedAt:  updatedInst.UpdatedAt,
+			Version:    trRes.Instance.Version,
+			Metadata:   cloneMetadata(trRes.Instance.Metadata),
+			CreatedAt:  trRes.Instance.CreatedAt,
+			UpdatedAt:  trRes.Instance.UpdatedAt,
 		},
-		Transition: rec,
+		Transition: trRes.Record,
 		From:       plan.From,
 		Event:      plan.Event,
 		To:         plan.To,
 		Changed:    plan.Changed,
-	}, nil
+	}
+
+	if len(r.afterCommit) > 0 {
+		hooks := append([]func(ctx context.Context, rec TransitionRecord, data C) error(nil), r.afterCommit...)
+		runHooks := func(postCtx context.Context) error {
+			var hookErrs []error
+			for _, hook := range hooks {
+				recCopy := trRes.Record
+				recCopy.Metadata = cloneMetadata(trRes.Record.Metadata)
+				if hErr := hook(postCtx, recCopy, data); hErr != nil {
+					hookErrs = append(hookErrs, hErr)
+				}
+			}
+			if len(hookErrs) > 0 {
+				return fmt.Errorf("%w: %w", ErrAfterCommit, errors.Join(hookErrs...))
+			}
+			return nil
+		}
+
+		if trRes.Committed {
+			if hErr := runHooks(ctx); hErr != nil {
+				return fireResult, hErr
+			}
+		} else {
+			if r.afterCommitScheduler == nil {
+				return FireResult[S, E]{}, ErrAfterCommitInExternalTx
+			}
+			if sErr := r.afterCommitScheduler(ctx, runHooks); sErr != nil {
+				return FireResult[S, E]{}, fmt.Errorf("%w: %w", ErrAfterCommit, sErr)
+			}
+		}
+	}
+
+	return fireResult, nil
 }
 
 // Audit queries transition audit records using the provided filters and sorting options.
@@ -373,16 +431,43 @@ func (r *Runner[S, E, C]) Audit(ctx context.Context, entityType, entityID string
 	})
 }
 
+var (
+	idMu      sync.Mutex
+	idLastMs  uint64
+	idCounter uint16
+)
+
 // generateMonotonicID generates a 32-hex-char time-ordered identifier (UUIDv7-style layout).
 func generateMonotonicID(now time.Time) (string, error) {
+	rawMs := now.UnixMilli()
+	var ms uint64
+	if rawMs > 0 {
+		ms = uint64(rawMs)
+	}
+
+	idMu.Lock()
+	if ms > idLastMs {
+		idLastMs = ms
+		idCounter = 0
+	} else {
+		if idCounter == 0x0fff {
+			idLastMs++
+			idCounter = 0
+		} else {
+			idCounter++
+		}
+		ms = idLastMs
+	}
+	seq := idCounter
+	idMu.Unlock()
+
 	var raw [16]byte
-	ms := uint64(now.UnixMilli())
 	binary.BigEndian.PutUint32(raw[0:4], uint32(ms>>16))
 	binary.BigEndian.PutUint16(raw[4:6], uint16(ms))
-	if _, err := rand.Read(raw[6:]); err != nil {
+	if _, err := rand.Read(raw[8:]); err != nil {
 		return "", err
 	}
-	raw[6] = (raw[6] & 0x0f) | 0x70
+	binary.BigEndian.PutUint16(raw[6:8], 0x7000|(seq&0x0fff))
 	raw[8] = (raw[8] & 0x3f) | 0x80
 	return hex.EncodeToString(raw[:]), nil
 }

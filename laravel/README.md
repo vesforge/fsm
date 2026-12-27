@@ -52,11 +52,23 @@ go run . fsm:audit -type order -id ord-123 -limit 50 -desc
 
 ### 2. Transactional State Transitions
 
+`NewRunner` and `NewRunnerFromPackage` automatically configure `core.WithAfterCommitScheduler(db.AfterCommit)` so `core.WithAfterCommit` hooks wait until the outermost `db.Transaction` commits and are discarded on rollback.
+
+Inside `core.WithOnTransitionTx`, use `core.TxFromContext(txCtx)` to execute queries on the active transaction directly (do **not** open a nested `db.Transaction` when using a standalone `*sql.DB` store; when participating in an outer `db.Transaction`, `txCtx` carries the same active transaction).
+
 ```go
-err := db.Transaction(r, func(ctx context.Context) error {
-	runner, err := fsm.NewRunner(ctx, bootstrap.FSMConfig, OrderMachine,
+err := db.Transaction(r.Context(), func(ctx context.Context) error {
+	runner, err := fsm.NewRunnerFromPackage(ctx, bootstrap.FSM, OrderMachine,
 		core.WithOnTransitionTx[OrderState, OrderEvent, OrderData](func(txCtx context.Context, rec core.TransitionRecord, data OrderData) error {
-			// Executes inside the same database transaction as the state update and audit log insert.
+			tx, ok := core.TxFromContext(txCtx)
+			if !ok {
+				return errors.New("expected active transaction")
+			}
+			_ = tx // Execute atomic side effects (e.g., outbox insert) on tx.
+			return nil
+		}),
+		core.WithAfterCommit[OrderState, OrderEvent, OrderData](func(postCtx context.Context, rec core.TransitionRecord, data OrderData) error {
+			// Deferred via db.AfterCommit until the outer transaction commits.
 			return nil
 		}),
 	)
@@ -71,6 +83,8 @@ err := db.Transaction(r, func(ctx context.Context) error {
 	return err
 })
 ```
+
+You can also pass `bootstrap.FSM.Config()` directly to `fsm.NewRunner(ctx, bootstrap.FSM.Config(), OrderMachine, ...)`.
 
 ### 3. Direct Store Resolution
 

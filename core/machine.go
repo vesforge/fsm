@@ -78,21 +78,25 @@ type transitionKey[S comparable, E comparable] struct {
 }
 
 type transitionSpec[S comparable, E comparable, C any] struct {
-	from    S
-	event   E
-	to      S
-	guards  []guardEntry[S, E, C]
-	actions []actionEntry[S, E, C]
+	from        S
+	event       E
+	to          S
+	guards      []guardEntry[S, E, C]
+	actions     []actionEntry[S, E, C]
+	hasNilGuard bool
 }
 
 // TransitionOption configures a transition registered on a Builder.
 type TransitionOption[S comparable, E comparable, C any] func(*transitionSpec[S, E, C], *bool)
 
 // WithGuard appends a guard predicate to a transition. Multiple guards evaluate with short-circuit AND.
+// When multiple guarded transitions share (from, event), they are evaluated in registration order
+// and the first matching transition wins.
 func WithGuard[S comparable, E comparable, C any](name string, fn GuardFunc[S, E, C]) TransitionOption[S, E, C] {
 	return func(spec *transitionSpec[S, E, C], hasNil *bool) {
 		if fn == nil {
 			*hasNil = true
+			spec.hasNilGuard = true
 			return
 		}
 		spec.guards = append(spec.guards, guardEntry[S, E, C]{name: name, fn: fn})
@@ -159,6 +163,8 @@ func (b *Builder[S, E, C]) Initial(state S) *Builder[S, E, C] {
 }
 
 // State registers a state and applies any provided state options.
+// Non-final sink states (states with no outgoing transitions) are allowed.
+// Note that Runner.Init persists the initial state without invoking OnEnter hooks.
 func (b *Builder[S, E, C]) State(state S, opts ...StateOption[S, C]) *Builder[S, E, C] {
 	spec := b.ensureState(state)
 	for _, opt := range opts {
@@ -246,35 +252,66 @@ func (b *Builder[S, E, C]) Validate() error {
 		errs = append(errs, ErrNoStates)
 	}
 
-	stateNames := make(map[string]S, len(b.states))
+	type namedState struct {
+		state S
+		name  string
+	}
+	sortedStates := make([]namedState, 0, len(b.states))
 	for st := range b.states {
-		name := formatSymbol(st)
-		if name == "" {
+		sortedStates = append(sortedStates, namedState{state: st, name: formatSymbol(st)})
+	}
+	sort.Slice(sortedStates, func(i, j int) bool {
+		return sortedStates[i].name < sortedStates[j].name
+	})
+
+	stateNames := make(map[string]S, len(b.states))
+	dupStateReported := make(map[string]bool)
+	for _, ns := range sortedStates {
+		if ns.name == "" {
 			errs = append(errs, ErrEmptyStateName)
 			continue
 		}
-		if prev, exists := stateNames[name]; exists && prev != st {
-			errs = append(errs, fmt.Errorf("%w: %q", ErrDuplicateStateName, name))
+		if prev, exists := stateNames[ns.name]; exists && prev != ns.state {
+			if !dupStateReported[ns.name] {
+				dupStateReported[ns.name] = true
+				errs = append(errs, fmt.Errorf("%w: %q", ErrDuplicateStateName, ns.name))
+			}
 			continue
 		}
-		stateNames[name] = st
+		stateNames[ns.name] = ns.state
 	}
 
-	eventNames := make(map[string]E, len(b.events))
+	type namedEvent struct {
+		event E
+		name  string
+	}
+	sortedEvents := make([]namedEvent, 0, len(b.events))
 	for ev := range b.events {
-		name := formatSymbol(ev)
-		if name == "" {
+		sortedEvents = append(sortedEvents, namedEvent{event: ev, name: formatSymbol(ev)})
+	}
+	sort.Slice(sortedEvents, func(i, j int) bool {
+		return sortedEvents[i].name < sortedEvents[j].name
+	})
+
+	eventNames := make(map[string]E, len(b.events))
+	dupEventReported := make(map[string]bool)
+	for _, ne := range sortedEvents {
+		if ne.name == "" {
 			errs = append(errs, ErrEmptyEventName)
 			continue
 		}
-		if prev, exists := eventNames[name]; exists && prev != ev {
-			errs = append(errs, fmt.Errorf("%w: %q", ErrDuplicateEventName, name))
+		if prev, exists := eventNames[ne.name]; exists && prev != ne.event {
+			if !dupEventReported[ne.name] {
+				dupEventReported[ne.name] = true
+				errs = append(errs, fmt.Errorf("%w: %q", ErrDuplicateEventName, ne.name))
+			}
 			continue
 		}
-		eventNames[name] = ev
+		eventNames[ne.name] = ne.event
 	}
 
 	byKey := make(map[transitionKey[S, E]][]transitionSpec[S, E, C])
+	var keys []transitionKey[S, E]
 	adj := make(map[S][]S, len(b.states))
 	finalViolationReported := make(map[S]bool)
 
@@ -284,17 +321,29 @@ func (b *Builder[S, E, C]) Validate() error {
 			errs = append(errs, fmt.Errorf("%w: %s", ErrTransitionFromFinalState, formatSymbol(tr.from)))
 		}
 		key := transitionKey[S, E]{from: tr.from, event: tr.event}
+		if _, exists := byKey[key]; !exists {
+			keys = append(keys, key)
+		}
 		byKey[key] = append(byKey[key], tr)
 		adj[tr.from] = append(adj[tr.from], tr.to)
 	}
 
+	sort.Slice(keys, func(i, j int) bool {
+		fi, fj := formatSymbol(keys[i].from), formatSymbol(keys[j].from)
+		if fi != fj {
+			return fi < fj
+		}
+		return formatSymbol(keys[i].event) < formatSymbol(keys[j].event)
+	})
+
 	dupReported := make(map[transitionKey[S, E]]bool)
-	for key, group := range byKey {
+	for _, key := range keys {
+		group := byKey[key]
 		if len(group) < 2 || dupReported[key] {
 			continue
 		}
 		for _, tr := range group {
-			if len(tr.guards) == 0 {
+			if len(tr.guards) == 0 && !tr.hasNilGuard {
 				dupReported[key] = true
 				errs = append(errs, fmt.Errorf("%w: (%s, %s)", ErrDuplicateTransition, formatSymbol(key.from), formatSymbol(key.event)))
 				break
@@ -428,8 +477,8 @@ type Machine[S comparable, E comparable, C any] struct {
 	fromEvents   map[S][]E
 }
 
-// TransitionResult describes the outcome of a stateless Machine.Fire call.
-type TransitionResult[S comparable, E comparable] struct {
+// StepResult describes the outcome of a stateless Machine.Fire call.
+type StepResult[S comparable, E comparable] struct {
 	From    S
 	Event   E
 	To      S
@@ -617,16 +666,16 @@ func (m *Machine[S, E, C]) Evaluate(ctx context.Context, from S, event E, data C
 	return TransitionPlan[S, E, C]{}, fmt.Errorf("%w: (%s, %s)", ErrGuardRejected, m.StateName(from), m.EventName(event))
 }
 
-// Fire evaluates and executes a stateless transition, returning the transition result.
-func (m *Machine[S, E, C]) Fire(ctx context.Context, from S, event E, data C) (TransitionResult[S, E], error) {
+// Fire evaluates and executes a stateless transition, returning the transition outcome.
+func (m *Machine[S, E, C]) Fire(ctx context.Context, from S, event E, data C) (StepResult[S, E], error) {
 	plan, err := m.Evaluate(ctx, from, event, data)
 	if err != nil {
-		return TransitionResult[S, E]{}, err
+		return StepResult[S, E]{}, err
 	}
 	if err := plan.RunEffects(ctx); err != nil {
-		return TransitionResult[S, E]{}, err
+		return StepResult[S, E]{}, err
 	}
-	return TransitionResult[S, E]{
+	return StepResult[S, E]{
 		From:    plan.From,
 		Event:   plan.Event,
 		To:      plan.To,

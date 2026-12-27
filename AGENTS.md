@@ -4,7 +4,7 @@
 
 - `github.com/vesforge/fsm/core` — pure Go generic `Machine[S, E, C]`, `Builder`, `Runner`, `Mermaid()`/`DOT()` diagram export, `DBTX`/`WithTx` transaction context helpers, and thread-safe `MemoryStore` (stdlib only).
 - `github.com/vesforge/fsm/store/postgres` — PostgreSQL `database/sql` implementation (`UPDATE ... RETURNING`, `WithSchema`, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
-- `github.com/vesforge/fsm/store/mysql` — MySQL 8+ `database/sql` implementation (`INSERT IGNORE`, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
+- `github.com/vesforge/fsm/store/mysql` — MySQL 8+ `database/sql` implementation (plain `INSERT` with duplicate-key 1062 mapping, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
 - `github.com/vesforge/fsm/migrations` — embedded SQL migrations (`PostgresFS`, `MySQLFS`).
 - `github.com/vesforge/fsm/laravel` — thin adapter sub-module for `go.laravel.com v0.7.0` (`package fsm`).
 - `github.com/vesforge/fsm/integration` — real PostgreSQL & MySQL integration test suite (`POSTGRES_DSN`, `MYSQL_DSN`).

@@ -1,3 +1,5 @@
+// Package mysql provides a MySQL 8+ and MariaDB 10.6+ database/sql Store implementation.
+// Configure the DSN with `?parseTime=true&loc=UTC`.
 package mysql
 
 import (
@@ -36,7 +38,11 @@ func WithTxExtractor(fn core.TxExtractor) Option {
 	}
 }
 
-// Store provides MySQL-backed persistence for finite state machines using database/sql.
+// Store provides MySQL 8+ and MariaDB 10.6+ persistence for finite state machines
+// using database/sql.
+//
+// Configure the MySQL/MariaDB DSN with `?parseTime=true&loc=UTC` so DATETIME(6)
+// columns scan into UTC time.Time values.
 type Store struct {
 	db          *sql.DB
 	tablePrefix string
@@ -62,7 +68,7 @@ func New(db *sql.DB, opts ...Option) (*Store, error) {
 			opt(s)
 		}
 	}
-	if err := core.ValidateSQLIdentifier(s.tablePrefix); err != nil {
+	if err := core.ValidateTablePrefix(s.tablePrefix); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -123,30 +129,150 @@ func (s *Store) normalizedPrefix() string {
 	return s.tablePrefix + "_"
 }
 
+func quoteIdent(id string) string {
+	return "`" + id + "`"
+}
+
 func (s *Store) tableName(base string) string {
-	return s.normalizedPrefix() + base
+	return quoteIdent(s.normalizedPrefix() + base)
 }
 
 func (s *Store) rewriteSQL(sqlText string) string {
 	prefix := s.normalizedPrefix()
-	if prefix == "" {
-		return sqlText
-	}
 	replacer := strings.NewReplacer(
 		"EXISTS fsm_instances ", "EXISTS "+s.tableName("fsm_instances")+" ",
 		"EXISTS fsm_transitions ", "EXISTS "+s.tableName("fsm_transitions")+" ",
+		"idx_fsm_instances_state", quoteIdent(prefix+"idx_fsm_instances_state"),
+		"idx_fsm_transitions_entity_created", quoteIdent(prefix+"idx_fsm_transitions_entity_created"),
+		"idx_fsm_transitions_created", quoteIdent(prefix+"idx_fsm_transitions_created"),
+		"uq_fsm_transitions_entity_version", quoteIdent(prefix+"uq_fsm_transitions_entity_version"),
 	)
 	return replacer.Replace(sqlText)
 }
 
 func splitStatements(sqlText string) []string {
-	parts := strings.Split(sqlText, ";")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		trimmed := strings.TrimSpace(p)
-		if trimmed != "" {
-			out = append(out, trimmed)
+	var (
+		stmts   []string
+		buf     strings.Builder
+		hasCode bool
+	)
+	flush := func() {
+		if hasCode {
+			if s := strings.TrimSpace(buf.String()); s != "" {
+				stmts = append(stmts, s)
+			}
 		}
+		buf.Reset()
+		hasCode = false
 	}
-	return out
+
+	n := len(sqlText)
+	for i := 0; i < n; {
+		ch := sqlText[i]
+		// Line comment: -- ... \n or # ... \n
+		if (ch == '-' && i+1 < n && sqlText[i+1] == '-') || ch == '#' {
+			start := i
+			if ch == '-' {
+				i += 2
+			} else {
+				i++
+			}
+			for i < n && sqlText[i] != '\n' {
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+		// Block comment: /* ... */
+		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			start := i
+			i += 2
+			for i < n {
+				if sqlText[i] == '*' && i+1 < n && sqlText[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+		// Single-quoted string literal (handles '' and backslash escapes)
+		if ch == '\'' {
+			hasCode = true
+			start := i
+			i++
+			for i < n {
+				if sqlText[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if sqlText[i] == '\'' {
+					i++
+					if i < n && sqlText[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+		// Double-quoted string literal / identifier (handles "" and backslash escapes)
+		if ch == '"' {
+			hasCode = true
+			start := i
+			i++
+			for i < n {
+				if sqlText[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if sqlText[i] == '"' {
+					i++
+					if i < n && sqlText[i] == '"' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+		// Backtick-quoted identifier (handles `` escapes)
+		if ch == '`' {
+			hasCode = true
+			start := i
+			i++
+			for i < n {
+				if sqlText[i] == '`' {
+					i++
+					if i < n && sqlText[i] == '`' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+		if ch == ';' {
+			flush()
+			i++
+			continue
+		}
+		if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+			hasCode = true
+		}
+		buf.WriteByte(ch)
+		i++
+	}
+	flush()
+	return stmts
 }
