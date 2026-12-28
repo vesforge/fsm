@@ -273,7 +273,7 @@ func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txH
 	if !ok {
 		return TransitionResult{}, fmt.Errorf("%w: %s/%s", ErrEntityNotFound, req.EntityType, req.EntityID)
 	}
-	if cur.Version != req.ExpectedVersion || (req.FromState != "" && cur.CurrentState != req.FromState) {
+	if cur.Version != req.ExpectedVersion || cur.CurrentState != req.FromState {
 		return TransitionResult{}, fmt.Errorf("%w: expected %s@%d, got %s@%d", ErrVersionConflict, req.FromState, req.ExpectedVersion, cur.CurrentState, cur.Version)
 	}
 

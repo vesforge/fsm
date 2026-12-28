@@ -9,12 +9,16 @@ import (
 	"maps"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/vesforge/fsm/core"
 )
 
-var _ core.Store = (*FSMStore)(nil)
+var (
+	_            core.Store = (*FSMStore)(nil)
+	savepointSeq atomic.Uint64
+)
 
 // DefaultAuditLimit is the default maximum number of audit records returned when AuditQuery.Limit <= 0.
 const DefaultAuditLimit = core.DefaultAuditLimit
@@ -105,9 +109,11 @@ func (s *FSMStore) Load(ctx context.Context, entityType, entityID string) (core.
 func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook core.TransitionHook) (core.TransitionResult, error) {
 	activeTx := s.store.txOrNil(ctx)
 	var (
-		dbtx    core.DBTX
-		hookCtx context.Context
-		tx      *sql.Tx
+		dbtx       core.DBTX
+		hookCtx    context.Context
+		tx         *sql.Tx
+		spName     string
+		spReleased bool
 	)
 	if activeTx == nil {
 		var err error
@@ -117,13 +123,28 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		}
 		defer func() { _ = tx.Rollback() }()
 		dbtx = tx
-		hookCtx = core.WithScopedTx(ctx, tx, s.store.db)
+		hookCtx = s.store.withOwnedTx(core.WithScopedTx(ctx, tx, s.store.db), tx)
 	} else {
 		dbtx = activeTx
 		if core.IsManualTxContext(ctx) {
 			hookCtx = ctx
 		} else {
 			hookCtx = core.WithScopedTx(ctx, activeTx, s.store.db)
+		}
+		if _, isRawDB := activeTx.(*sql.DB); !isRawDB {
+			spName = fmt.Sprintf("vesforge_fsm_sp_%d", savepointSeq.Add(1))
+			if _, err := dbtx.ExecContext(ctx, "SAVEPOINT "+spName); err != nil {
+				return core.TransitionResult{}, fmt.Errorf("mysql: create savepoint: %w", err)
+			}
+			defer func() {
+				if spReleased {
+					return
+				}
+				rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				_, _ = dbtx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+spName)
+				_, _ = dbtx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+spName)
+			}()
 		}
 	}
 
@@ -183,6 +204,7 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 			SELECT 1
 			FROM %s
 			WHERE entity_type = ? AND entity_id = ?
+			LOCK IN SHARE MODE
 		`, instancesTable)
 		existsErr := dbtx.QueryRowContext(ctx, existsQuery, req.EntityType, req.EntityID).Scan(&exists)
 		if errors.Is(existsErr, sql.ErrNoRows) {
@@ -270,6 +292,13 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		if err := txHook(hookCtx, hookRec); err != nil {
 			return core.TransitionResult{}, err
 		}
+	}
+
+	if spName != "" {
+		if _, err := dbtx.ExecContext(ctx, "RELEASE SAVEPOINT "+spName); err != nil {
+			return core.TransitionResult{}, fmt.Errorf("mysql: release savepoint: %w", err)
+		}
+		spReleased = true
 	}
 
 	if tx != nil {

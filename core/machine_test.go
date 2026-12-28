@@ -360,3 +360,22 @@ func TestMachineErrorPropagationAndImmutability(t *testing.T) {
 		t.Fatalf("expected hookErr from Fire, got %v", err)
 	}
 }
+
+type ptrStringerState struct{ name string }
+
+func (p *ptrStringerState) String() string { return p.name }
+
+func TestTypedNilStringerSymbolNoPanic(t *testing.T) {
+	var nilState *ptrStringerState
+	active := &ptrStringerState{name: "active"}
+	m, err := core.NewBuilder[*ptrStringerState, string, struct{}]().
+		Initial(nilState).
+		Transition(nilState, "go", active).
+		Build()
+	if err != nil {
+		t.Fatalf("Build with typed-nil Stringer state panicked or failed: %v", err)
+	}
+	if name := m.StateName(nilState); name == "" {
+		t.Fatal("expected non-empty fallback name for typed-nil Stringer state")
+	}
+}

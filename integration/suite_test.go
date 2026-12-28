@@ -523,4 +523,54 @@ func runFSMIntegrationSuite(
 			t.Fatalf("case-sensitive ID collision: upper=%+v lower=%+v", loadedUpper, stLower)
 		}
 	})
+
+	t.Run("external tx savepoint rolls back dirty write on txHook error", func(t *testing.T) {
+		reset(t)
+		m := buildOrderMachine(t)
+		setupRunner, err := core.NewRunner(store, m)
+		if err != nil {
+			t.Fatalf("NewRunner setup: %v", err)
+		}
+		if _, err := setupRunner.Init(ctx, "order", "sp-1"); err != nil {
+			t.Fatalf("Init sp-1: %v", err)
+		}
+
+		hookErr := errors.New("partial failure")
+		failRunner, err := core.NewRunner(store, m,
+			core.WithOnTransitionTx[orderState, orderEvent, orderCtx](func(context.Context, core.TransitionRecord, orderCtx) error {
+				return hookErr
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner fail: %v", err)
+		}
+
+		extTx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		if _, err := failRunner.Fire(core.WithTx(ctx, extTx), "order", "sp-1", eventPay, orderCtx{allow: true}); !errors.Is(err, hookErr) {
+			_ = extTx.Rollback()
+			t.Fatalf("expected hookErr, got %v", err)
+		}
+		// Outer tx commits cleanly; failed transition must have rolled back via SAVEPOINT.
+		if err := extTx.Commit(); err != nil {
+			t.Fatalf("extTx.Commit: %v", err)
+		}
+
+		loaded, err := setupRunner.Load(ctx, "order", "sp-1")
+		if err != nil {
+			t.Fatalf("Load sp-1: %v", err)
+		}
+		if loaded.State != statePending || loaded.Version != 1 {
+			t.Fatalf("expected sp-1 rolled back to pending@1, got %s@%d", loaded.State, loaded.Version)
+		}
+		recs, err := setupRunner.Audit(ctx, "order", "sp-1")
+		if err != nil {
+			t.Fatalf("Audit sp-1: %v", err)
+		}
+		if len(recs) != 0 {
+			t.Fatalf("expected 0 audit rows after savepoint rollback, got %+v", recs)
+		}
+	})
 }

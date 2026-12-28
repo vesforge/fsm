@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/vesforge/fsm/core"
 )
 
-var _ core.Store = (*FSMStore)(nil)
+var (
+	_            core.Store = (*FSMStore)(nil)
+	savepointSeq atomic.Uint64
+)
 
 // DefaultAuditLimit is the default maximum number of audit records returned when AuditQuery.Limit <= 0.
 const DefaultAuditLimit = core.DefaultAuditLimit
@@ -106,9 +110,11 @@ func (f *FSMStore) Load(ctx context.Context, entityType, entityID string) (core.
 func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook core.TransitionHook) (core.TransitionResult, error) {
 	activeTx := f.store.txOrNil(ctx)
 	var (
-		dbtx    core.DBTX
-		hookCtx context.Context
-		ownedTx *sql.Tx
+		dbtx       core.DBTX
+		hookCtx    context.Context
+		ownedTx    *sql.Tx
+		spName     string
+		spReleased bool
 	)
 	if activeTx == nil {
 		tx, err := f.store.db.BeginTx(ctx, nil)
@@ -118,13 +124,28 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		ownedTx = tx
 		defer func() { _ = ownedTx.Rollback() }()
 		dbtx = tx
-		hookCtx = core.WithScopedTx(ctx, tx, f.store.db)
+		hookCtx = f.store.withOwnedTx(core.WithScopedTx(ctx, tx, f.store.db), tx)
 	} else {
 		dbtx = activeTx
 		if core.IsManualTxContext(ctx) {
 			hookCtx = ctx
 		} else {
 			hookCtx = core.WithScopedTx(ctx, activeTx, f.store.db)
+		}
+		if _, isRawDB := activeTx.(*sql.DB); !isRawDB {
+			spName = fmt.Sprintf("vesforge_fsm_sp_%d", savepointSeq.Add(1))
+			if _, err := dbtx.ExecContext(ctx, "SAVEPOINT "+spName); err != nil {
+				return core.TransitionResult{}, fmt.Errorf("postgres: create savepoint: %w", err)
+			}
+			defer func() {
+				if spReleased {
+					return
+				}
+				rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				_, _ = dbtx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+spName)
+				_, _ = dbtx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+spName)
+			}()
 		}
 	}
 
@@ -258,6 +279,13 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		if err := txHook(hookCtx, hookRec); err != nil {
 			return core.TransitionResult{}, err
 		}
+	}
+
+	if spName != "" {
+		if _, err := dbtx.ExecContext(ctx, "RELEASE SAVEPOINT "+spName); err != nil {
+			return core.TransitionResult{}, fmt.Errorf("postgres: release savepoint: %w", err)
+		}
+		spReleased = true
 	}
 
 	if ownedTx != nil {

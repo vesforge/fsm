@@ -48,6 +48,16 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 // When connection is empty, TxExtractor binds to whichever active transaction is
 // carried by ctx. Callers mixing multiple database connections should use
 // StoreFromContext, which binds extraction to the resolved connection pool.
+func isTransactionHandle(ctx context.Context, conn *db.DB) bool {
+	if conn == nil {
+		return false
+	}
+	if conn.InTransaction() {
+		return true
+	}
+	return db.From(db.Outside(conn.Context(ctx))) != conn
+}
+
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
 		if core.IsManualTxContext(ctx) {
@@ -64,7 +74,7 @@ func TxExtractor(connection string) core.TxExtractor {
 				return tx
 			}
 		}
-		if !conn.InTransaction() {
+		if !isTransactionHandle(ctx, conn) {
 			return nil
 		}
 		return conn
@@ -88,7 +98,7 @@ func storeAndConnFromContext(ctx context.Context, cfg Config) (core.Store, *db.D
 			}
 		}
 		callConn, err := safeResolveDB(callCtx, cfg.Connection)
-		if err != nil || callConn == nil || !callConn.InTransaction() {
+		if err != nil || callConn == nil || !isTransactionHandle(callCtx, callConn) {
 			return nil
 		}
 		if callConn.Pool() != baseConn.Pool() {

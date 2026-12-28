@@ -1130,6 +1130,21 @@ func TestTxFromContextForOwnerEdgeCasesAndSchedulerErrorPrecedence(t *testing.T)
 	if res.Instance.State != "paid" || res.Instance.Version != 2 {
 		t.Fatalf("expected committed FireResult preserved, got %+v", res)
 	}
+
+	// MemoryStore.Transition must reject empty FromState when current state is non-empty (SQL parity).
+	_, err = store.Transition(ctx, core.TransitionRequest{
+		TransitionID:    "tr-empty-from",
+		EntityType:      "order",
+		EntityID:        "sched-1",
+		FromState:       "",
+		Event:           "ship",
+		ToState:         "shipped",
+		ExpectedVersion: 2,
+		Now:             time.Now().UTC(),
+	}, nil)
+	if !errors.Is(err, core.ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict for empty FromState, got %v", err)
+	}
 }
 
 type dummyDBTX struct{}

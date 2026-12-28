@@ -706,7 +706,7 @@ func evalGuards[S comparable, E comparable, C any](ctx context.Context, tr trans
 }
 
 func formatSymbol[T any](v T) string {
-	if s, ok := any(v).(fmt.Stringer); ok {
+	if s, ok := any(v).(fmt.Stringer); ok && !isNilAny(v) {
 		return s.String()
 	}
 	rv := reflect.ValueOf(v)

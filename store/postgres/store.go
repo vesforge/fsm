@@ -116,10 +116,26 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return nil
 }
 
+type ownedTxContextKey struct{}
+
+type ownedTxContextValue struct {
+	store *Store
+	tx    core.DBTX
+}
+
+func (s *Store) withOwnedTx(ctx context.Context, tx core.DBTX) context.Context {
+	return context.WithValue(ctx, ownedTxContextKey{}, ownedTxContextValue{store: s, tx: tx})
+}
+
 func (s *Store) txOrNil(ctx context.Context) core.DBTX {
 	if s.txExtractor != nil {
 		if tx := s.txExtractor(ctx); !core.IsNilDBTX(tx) {
 			return tx
+		}
+	}
+	if ctx != nil {
+		if val, ok := ctx.Value(ownedTxContextKey{}).(ownedTxContextValue); ok && val.store == s && !core.IsNilDBTX(val.tx) {
+			return val.tx
 		}
 	}
 	return nil

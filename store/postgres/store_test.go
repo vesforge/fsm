@@ -497,8 +497,11 @@ func TestTransitionOptimisticLockAndHooks(t *testing.T) {
 		if state.txCommits != 0 || state.txRollbacks != 0 {
 			t.Fatalf("external tx must not be committed or rolled back by store, got commits=%d rollbacks=%d", state.txCommits, state.txRollbacks)
 		}
-		if !strings.Contains(state.queries[0].query, "metadata = $3::jsonb") || !strings.Contains(state.queries[0].query, "AND current_state = $7") {
-			t.Fatalf("expected metadata update and current_state check when UpdateInstanceMetadata=true, got %s", state.queries[0].query)
+		if !strings.HasPrefix(state.queries[0].query, "SAVEPOINT ") {
+			t.Fatalf("expected SAVEPOINT first for external tx, got %s", state.queries[0].query)
+		}
+		if !strings.Contains(state.queries[1].query, "metadata = $3::jsonb") || !strings.Contains(state.queries[1].query, "AND current_state = $7") {
+			t.Fatalf("expected metadata update and current_state check when UpdateInstanceMetadata=true, got %s", state.queries[1].query)
 		}
 	})
 }
@@ -581,4 +584,87 @@ func TestAuditFiltersAndOrdering(t *testing.T) {
 	if md, err := unmarshalMetadata([]byte(`{}`)); err != nil || md != nil {
 		t.Fatalf("expected nil metadata for empty JSON object, got %#v err=%v", md, err)
 	}
+}
+
+func TestOwnedTxPreservedWithCustomExtractorAndExternalSavepointRollback(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	created := now.Add(-time.Hour)
+
+	t.Run("custom WithTxExtractor still sees ownedTx inside txHook", func(t *testing.T) {
+		var sawLoadInTx bool
+		state := &mockDBState{
+			queryFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Rows, error) {
+				if strings.Contains(query, "FROM \"fsm_instances\"") {
+					sawLoadInTx = inTx
+					return &mockRows{
+						cols: []string{"entity_type", "entity_id", "current_state", "version", "metadata", "created_at", "updated_at"},
+						data: [][]driver.Value{{"order", "ord-1", "paid", int64(2), []byte(`{}`), created, now}},
+					}, nil
+				}
+				return &mockRows{
+					cols: []string{"metadata", "created_at"},
+					data: [][]driver.Value{{[]byte(`{}`), created}},
+				}, nil
+			},
+		}
+		db := newMockSQLDB(t, state)
+		st, err := New(db, WithTxExtractor(func(context.Context) core.DBTX { return nil }))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = st.FSM().Transition(context.Background(), core.TransitionRequest{
+			TransitionID: "tr-owned", EntityType: "order", EntityID: "ord-1",
+			FromState: "pending", Event: "pay", ToState: "paid", ExpectedVersion: 1, Now: now,
+		}, func(hookCtx context.Context, _ core.TransitionRecord) error {
+			_, loadErr := st.FSM().Load(hookCtx, "order", "ord-1")
+			return loadErr
+		})
+		if err != nil {
+			t.Fatalf("Transition: %v", err)
+		}
+		if !sawLoadInTx {
+			t.Fatal("expected Load inside txHook with custom extractor to run inside ownedTx")
+		}
+	})
+
+	t.Run("external tx rolls back savepoint on txHook error", func(t *testing.T) {
+		state := &mockDBState{
+			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+				return &mockRows{
+					cols: []string{"metadata", "created_at"},
+					data: [][]driver.Value{{[]byte(`{}`), created}},
+				}, nil
+			},
+		}
+		db := newMockSQLDB(t, state)
+		st, _ := New(db)
+		extTx, err := db.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = extTx.Rollback() }()
+
+		hookErr := errors.New("boom")
+		_, err = st.FSM().Transition(core.WithTx(context.Background(), extTx), core.TransitionRequest{
+			TransitionID: "tr-sp", EntityType: "order", EntityID: "ord-1",
+			FromState: "pending", Event: "pay", ToState: "paid", ExpectedVersion: 1, Now: now,
+		}, func(context.Context, core.TransitionRecord) error { return hookErr })
+		if !errors.Is(err, hookErr) {
+			t.Fatalf("expected hookErr, got %v", err)
+		}
+		var sawSP, sawRB, sawRel bool
+		for _, q := range state.queries {
+			switch {
+			case strings.HasPrefix(q.query, "SAVEPOINT "):
+				sawSP = true
+			case strings.HasPrefix(q.query, "ROLLBACK TO SAVEPOINT "):
+				sawRB = true
+			case strings.HasPrefix(q.query, "RELEASE SAVEPOINT "):
+				sawRel = true
+			}
+		}
+		if !sawSP || !sawRB || !sawRel {
+			t.Fatalf("expected SAVEPOINT/ROLLBACK/RELEASE, got sp=%v rb=%v rel=%v", sawSP, sawRB, sawRel)
+		}
+	})
 }

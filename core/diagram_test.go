@@ -78,7 +78,7 @@ func TestDiagramEscaping(t *testing.T) {
 	}
 
 	mermaid := m.Mermaid()
-	if !strings.Contains(mermaid, `state "start \"1\"" as start_1`) {
+	if !strings.Contains(mermaid, `state "start &quot;1&quot;" as start_1`) {
 		t.Fatalf("expected escaped Mermaid alias, got:\n%s", mermaid)
 	}
 	if !strings.Contains(mermaid, `state "done\\end" as done_end`) {

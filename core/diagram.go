@@ -255,7 +255,7 @@ func escapeDiagramText(s string) string {
 func escapeMermaidAlias(s string) string {
 	replacer := strings.NewReplacer(
 		`\`, `\\`,
-		`"`, `\"`,
+		`"`, `&quot;`,
 		"\n", `\n`,
 		"\r", `\r`,
 		"\t", `\t`,

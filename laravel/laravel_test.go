@@ -823,6 +823,26 @@ func TestRound2LaravelRegressions(t *testing.T) {
 			t.Fatal("expected custom AfterCommit scheduler to override Laravel validator")
 		}
 	})
+
+	t.Run("ended Laravel tx surfaces ErrTransactionEnded instead of falling back to pool", func(t *testing.T) {
+		var endedCtx context.Context
+		if err := db.Transaction(appCtx, func(txCtx context.Context) error {
+			endedCtx = txCtx
+			return nil
+		}); err != nil {
+			t.Fatalf("db.Transaction: %v", err)
+		}
+		st, err := StoreFromContext(appCtx, Config{})
+		if err != nil {
+			t.Fatalf("StoreFromContext: %v", err)
+		}
+		if _, err := st.Audit(endedCtx, core.AuditQuery{}); !errors.Is(err, db.ErrTransactionEnded) {
+			t.Fatalf("expected ErrTransactionEnded on stale committed txCtx, got %v", err)
+		}
+		if _, err := st.Audit(db.Outside(endedCtx), core.AuditQuery{}); err != nil {
+			t.Fatalf("expected db.Outside(endedCtx) to execute on pool cleanly, got %v", err)
+		}
+	})
 }
 
 type externalTxMemoryStore struct {
