@@ -8,6 +8,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
+	"github.com/vesforge/fsm/core"
 	"github.com/vesforge/fsm/store/mysql"
 )
 
@@ -49,4 +50,28 @@ func TestMySQLIntegration(t *testing.T) {
 	}
 
 	runFSMIntegrationSuite(t, db, store.FSM(), reset)
+
+	t.Run("interpolateParams=true metadata JSON string binding", func(t *testing.T) {
+		reset(t)
+		ipDB, err := sql.Open("mysql", dsn+"&interpolateParams=true")
+		if err != nil {
+			t.Fatalf("sql.Open interpolateParams=true: %v", err)
+		}
+		t.Cleanup(func() { _ = ipDB.Close() })
+		ipStore, err := mysql.New(ipDB, mysql.WithTablePrefix("it"))
+		if err != nil {
+			t.Fatalf("mysql.New interpolateParams=true: %v", err)
+		}
+		m := buildOrderMachine(t)
+		r, err := core.NewRunner(ipStore.FSM(), m)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "ip-1", core.WithInitialMetadata(map[string]string{"k": "v"})); err != nil {
+			t.Fatalf("Init under interpolateParams=true: %v", err)
+		}
+		if _, err := r.Fire(ctx, "order", "ip-1", eventPay, orderCtx{allow: true}, core.WithTransitionMetadata(map[string]string{"by": "it"})); err != nil {
+			t.Fatalf("Fire under interpolateParams=true: %v", err)
+		}
+	})
 }

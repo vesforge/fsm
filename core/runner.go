@@ -17,7 +17,7 @@ type RunnerOption[S comparable, E comparable, C any] func(*Runner[S, E, C])
 // WithRunnerClock sets the clock used for instance timestamps and transition IDs.
 func WithRunnerClock[S comparable, E comparable, C any](c Clock) RunnerOption[S, E, C] {
 	return func(r *Runner[S, E, C]) {
-		if c != nil {
+		if !isNilAny(c) {
 			r.clock = c
 		}
 	}
@@ -47,10 +47,24 @@ func WithAfterCommit[S comparable, E comparable, C any](fn func(ctx context.Cont
 
 // WithAfterCommitScheduler registers a scheduler used to defer AfterCommit hooks
 // when Store.Transition participates in an external transaction (Committed == false).
+// It clears any validator previously installed by WithAfterCommitValidator.
 func WithAfterCommitScheduler[S comparable, E comparable, C any](fn func(ctx context.Context, run func(context.Context) error) error) RunnerOption[S, E, C] {
 	return func(r *Runner[S, E, C]) {
 		r.afterCommitScheduler = fn
+		r.afterCommitValidator = nil
 	}
+}
+
+// WithAfterCommitValidator registers a preflight check invoked before any DB writes
+// when AfterCommit hooks are configured and Fire runs inside an external transaction.
+func WithAfterCommitValidator[S comparable, E comparable, C any](fn func(ctx context.Context) error) RunnerOption[S, E, C] {
+	return func(r *Runner[S, E, C]) {
+		r.afterCommitValidator = fn
+	}
+}
+
+type externalTxDetector interface {
+	InExternalTx(ctx context.Context) bool
 }
 
 type initOptions struct {
@@ -184,11 +198,15 @@ type Runner[S comparable, E comparable, C any] struct {
 	onTransitionTx       []func(ctx context.Context, rec TransitionRecord, data C) error
 	afterCommit          []func(ctx context.Context, rec TransitionRecord, data C) error
 	afterCommitScheduler func(ctx context.Context, run func(context.Context) error) error
+	afterCommitValidator func(ctx context.Context) error
+	idMu                 sync.Mutex
+	idLastMs             uint64
+	idCounter            uint16
 }
 
 // NewRunner constructs a transactional Runner bound to store and machine.
 func NewRunner[S comparable, E comparable, C any](store Store, machine *Machine[S, E, C], opts ...RunnerOption[S, E, C]) (*Runner[S, E, C], error) {
-	if store == nil {
+	if isNilAny(store) {
 		return nil, ErrNilStore
 	}
 	if machine == nil {
@@ -225,7 +243,7 @@ func (r *Runner[S, E, C]) Init(ctx context.Context, entityType, entityID string,
 	}
 
 	initialState := r.machine.InitialState()
-	now := r.clock.Now().UTC()
+	now := r.clock.Now().UTC().Truncate(time.Microsecond)
 	inst := Instance{
 		EntityType:   entityType,
 		EntityID:     entityID,
@@ -294,9 +312,22 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		}
 	}
 
-	if len(r.afterCommit) > 0 && r.afterCommitScheduler == nil {
-		if _, inTx := TxFromContext(ctx); inTx {
-			return FireResult[S, E]{}, ErrAfterCommitInExternalTx
+	if len(r.afterCommit) > 0 {
+		inTx := false
+		if det, ok := r.store.(externalTxDetector); ok {
+			inTx = det.InExternalTx(ctx)
+		} else {
+			_, inTx = TxFromContext(ctx)
+		}
+		if inTx {
+			if r.afterCommitScheduler == nil {
+				return FireResult[S, E]{}, ErrAfterCommitInExternalTx
+			}
+			if r.afterCommitValidator != nil {
+				if vErr := r.afterCommitValidator(ctx); vErr != nil {
+					return FireResult[S, E]{}, vErr
+				}
+			}
 		}
 	}
 
@@ -323,8 +354,8 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		return FireResult[S, E]{}, err
 	}
 
-	now := r.clock.Now().UTC()
-	transitionID, err := generateMonotonicID(now)
+	now := r.clock.Now().UTC().Truncate(time.Microsecond)
+	transitionID, err := r.generateMonotonicID(now)
 	if err != nil {
 		return FireResult[S, E]{}, fmt.Errorf("fsm: generate transition id: %w", err)
 	}
@@ -350,7 +381,9 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 			return err
 		}
 		for _, hook := range r.onTransitionTx {
-			if err := hook(txCtx, rec, data); err != nil {
+			recCopy := rec
+			recCopy.Metadata = cloneMetadata(rec.Metadata)
+			if err := hook(txCtx, recCopy, data); err != nil {
 				return err
 			}
 		}
@@ -362,6 +395,8 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		return FireResult[S, E]{}, err
 	}
 
+	transitionCopy := trRes.Record
+	transitionCopy.Metadata = cloneMetadata(trRes.Record.Metadata)
 	fireResult := FireResult[S, E]{
 		Instance: Stateful[S]{
 			EntityType: trRes.Instance.EntityType,
@@ -372,7 +407,7 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 			CreatedAt:  trRes.Instance.CreatedAt,
 			UpdatedAt:  trRes.Instance.UpdatedAt,
 		},
-		Transition: trRes.Record,
+		Transition: transitionCopy,
 		From:       plan.From,
 		Event:      plan.Event,
 		To:         plan.To,
@@ -405,6 +440,12 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 				return FireResult[S, E]{}, ErrAfterCommitInExternalTx
 			}
 			if sErr := r.afterCommitScheduler(ctx, runHooks); sErr != nil {
+				if errors.Is(sErr, ErrAfterCommitInExternalTx) {
+					return FireResult[S, E]{}, sErr
+				}
+				if errors.Is(sErr, ErrAfterCommit) {
+					return fireResult, sErr
+				}
 				return FireResult[S, E]{}, fmt.Errorf("%w: %w", ErrAfterCommit, sErr)
 			}
 		}
@@ -431,35 +472,29 @@ func (r *Runner[S, E, C]) Audit(ctx context.Context, entityType, entityID string
 	})
 }
 
-var (
-	idMu      sync.Mutex
-	idLastMs  uint64
-	idCounter uint16
-)
-
 // generateMonotonicID generates a 32-hex-char time-ordered identifier (UUIDv7-style layout).
-func generateMonotonicID(now time.Time) (string, error) {
+func (r *Runner[S, E, C]) generateMonotonicID(now time.Time) (string, error) {
 	rawMs := now.UnixMilli()
 	var ms uint64
 	if rawMs > 0 {
 		ms = uint64(rawMs)
 	}
 
-	idMu.Lock()
-	if ms > idLastMs {
-		idLastMs = ms
-		idCounter = 0
+	r.idMu.Lock()
+	if ms > r.idLastMs {
+		r.idLastMs = ms
+		r.idCounter = 0
 	} else {
-		if idCounter == 0x0fff {
-			idLastMs++
-			idCounter = 0
+		if r.idCounter == 0x0fff {
+			r.idLastMs++
+			r.idCounter = 0
 		} else {
-			idCounter++
+			r.idCounter++
 		}
-		ms = idLastMs
+		ms = r.idLastMs
 	}
-	seq := idCounter
-	idMu.Unlock()
+	seq := r.idCounter
+	r.idMu.Unlock()
 
 	var raw [16]byte
 	binary.BigEndian.PutUint32(raw[0:4], uint32(ms>>16))

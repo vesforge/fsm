@@ -23,6 +23,11 @@ type FSMStore struct {
 	store *Store
 }
 
+// InExternalTx reports whether ctx carries an active transaction for this store.
+func (f *FSMStore) InExternalTx(ctx context.Context) bool {
+	return f.store.txOrNil(ctx) != nil
+}
+
 // Create inserts a new entity instance, returning core.ErrEntityAlreadyExists on conflict.
 func (f *FSMStore) Create(ctx context.Context, inst core.Instance) error {
 	metaJSON, err := marshalMetadata(inst.Metadata)
@@ -113,10 +118,14 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		ownedTx = tx
 		defer func() { _ = ownedTx.Rollback() }()
 		dbtx = tx
-		hookCtx = core.WithTx(ctx, tx)
+		hookCtx = core.WithScopedTx(ctx, tx, f.store.db)
 	} else {
 		dbtx = activeTx
-		hookCtx = core.WithTx(ctx, activeTx)
+		if core.IsManualTxContext(ctx) {
+			hookCtx = ctx
+		} else {
+			hookCtx = core.WithScopedTx(ctx, activeTx, f.store.db)
+		}
 	}
 
 	nowUTC := req.Now.UTC()
@@ -310,6 +319,8 @@ func (f *FSMStore) Audit(ctx context.Context, q core.AuditQuery) ([]core.Transit
 	limit := q.Limit
 	if limit <= 0 {
 		limit = DefaultAuditLimit
+	} else if limit > core.MaxAuditLimit {
+		limit = core.MaxAuditLimit
 	}
 	b.WriteString(" LIMIT ")
 	b.WriteString(nextArg(limit))
@@ -368,11 +379,15 @@ func scanTransitionRecord(rows *sql.Rows) (core.TransitionRecord, error) {
 	return rec, nil
 }
 
-func marshalMetadata(md map[string]string) ([]byte, error) {
+func marshalMetadata(md map[string]string) (string, error) {
 	if len(md) == 0 {
-		return []byte("{}"), nil
+		return "{}", nil
 	}
-	return json.Marshal(md)
+	b, err := json.Marshal(md)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func unmarshalMetadata(raw []byte) (map[string]string, error) {

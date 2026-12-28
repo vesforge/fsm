@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -712,4 +713,234 @@ func TestMemoryStorePanicRollbackFromStateAndZeroValue(t *testing.T) {
 			t.Fatalf("expected 0 audit records after txHook panic, got %d, err=%v", len(recs), auditErr)
 		}
 	})
+
+	t.Run("MemoryStore isolates uncommitted writes and allows same-entity re-entrancy", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		m, err := core.NewBuilder[string, string, int]().
+			Initial("pending").
+			Final("shipped").
+			Transition("pending", "pay", "paid").
+			Transition("paid", "ship", "shipped").
+			Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+
+		hookEntered := make(chan struct{})
+		releaseHook := make(chan struct{})
+		var (
+			r    *core.Runner[string, string, int]
+			once sync.Once
+		)
+		r, err = core.NewRunner(store, m,
+			core.WithOnTransitionTx[string, string, int](func(txCtx context.Context, rec core.TransitionRecord, data int) error {
+				if rec.ToState == "paid" {
+					once.Do(func() { close(hookEntered) })
+					<-releaseHook
+					// Re-entrant transition on the same entity must not deadlock.
+					_, fireErr := r.Fire(txCtx, "order", "reent-1", "ship", data)
+					return fireErr
+				}
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "reent-1"); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, fErr := r.Fire(ctx, "order", "reent-1", "pay", 1)
+			done <- fErr
+		}()
+
+		<-hookEntered
+		// Concurrent reader MUST still see committed state "pending", not dirty "paid".
+		seen, loadErr := r.Load(ctx, "order", "reent-1")
+		if loadErr != nil || seen.State != "pending" || seen.Version != 1 {
+			t.Fatalf("dirty read detected during uncommitted txHook: %+v err=%v", seen, loadErr)
+		}
+		close(releaseHook)
+		if fErr := <-done; fErr != nil {
+			t.Fatalf("re-entrant Fire failed: %v", fErr)
+		}
+		final, loadErr := r.Load(ctx, "order", "reent-1")
+		if loadErr != nil || final.State != "shipped" || final.Version != 3 {
+			t.Fatalf("expected committed shipped@v3, got %+v err=%v", final, loadErr)
+		}
+	})
+
+	t.Run("typed-nil store rejected and timestamp truncated to microseconds", func(t *testing.T) {
+		var nilStore *core.MemoryStore
+		m := newOrderMachine(t, nil)
+		if _, err := core.NewRunner(nilStore, m); !errors.Is(err, core.ErrNilStore) {
+			t.Fatalf("expected ErrNilStore for typed-nil store, got %v", err)
+		}
+
+		store := core.NewMemoryStore()
+		nanoTime := time.Date(2026, 12, 28, 12, 0, 0, 123456789, time.UTC)
+		r, err := core.NewRunner(store, m, core.WithRunnerClock[string, string, int](&fixedClock{now: nanoTime}))
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		st, err := r.Init(ctx, "order", "ts-1")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if st.UpdatedAt.Nanosecond()%1000 != 0 {
+			t.Fatalf("expected microsecond-truncated timestamp, got %v", st.UpdatedAt)
+		}
+	})
+
+	t.Run("memory overlay retains nested locks, rolls back atomically, and stages Create", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		m := newOrderMachine(t, nil)
+
+		var r *core.Runner[string, string, int]
+		var err error
+		bLocked := make(chan struct{})
+		releaseA := make(chan struct{})
+		r, err = core.NewRunner(store, m,
+			core.WithOnTransitionTx[string, string, int](func(txCtx context.Context, rec core.TransitionRecord, data int) error {
+				if rec.EntityID == "a-1" && rec.ToState == "paid" {
+					// Nested transition on b-1 acquires b-1 lock; must stay held until a-1 commits.
+					if _, fErr := r.Fire(txCtx, "order", "b-1", "pay", data); fErr != nil {
+						return fErr
+					}
+					close(bLocked)
+					<-releaseA
+				}
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		_, _ = r.Init(ctx, "order", "a-1")
+		_, _ = r.Init(ctx, "order", "b-1")
+
+		aDone := make(chan error, 1)
+		go func() {
+			_, fErr := r.Fire(ctx, "order", "a-1", "pay", 1)
+			aDone <- fErr
+		}()
+
+		<-bLocked
+		// Concurrent writer on b-1 must block until a-1 commits, then fail with version conflict (or see v2).
+		bDone := make(chan error, 1)
+		go func() {
+			_, fErr := r.Fire(ctx, "order", "b-1", "pay", 2, core.WithExpectedVersion(1))
+			bDone <- fErr
+		}()
+		select {
+		case fErr := <-bDone:
+			t.Fatalf("expected concurrent writer on nested-locked b-1 to block until root commit, finished early: %v", fErr)
+		case <-time.After(30 * time.Millisecond):
+		}
+		close(releaseA)
+		if fErr := <-aDone; fErr != nil {
+			t.Fatalf("a-1 Fire failed: %v", fErr)
+		}
+		if fErr := <-bDone; !errors.Is(fErr, core.ErrVersionConflict) {
+			t.Fatalf("expected ErrVersionConflict for concurrent b-1 writer, got %v", fErr)
+		}
+
+		// Nested failure must roll back child instance C and child Init D without leaving orphan state.
+		var r2 *core.Runner[string, string, int]
+		r2, err = core.NewRunner(store, m,
+			core.WithOnTransitionTx[string, string, int](func(txCtx context.Context, rec core.TransitionRecord, _ int) error {
+				switch rec.EntityID {
+				case "p-1":
+					_, _ = r2.Fire(txCtx, "order", "b-fail", "pay", 1) // swallowed inner failure
+					return nil
+				case "b-fail":
+					if _, iErr := r2.Init(txCtx, "order", "created-in-tx"); iErr != nil {
+						return iErr
+					}
+					if _, fErr := r2.Fire(txCtx, "order", "c-1", "pay", 1); fErr != nil {
+						return fErr
+					}
+					return errors.New("b-fail boom")
+				}
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner r2: %v", err)
+		}
+		_, _ = r2.Init(ctx, "order", "p-1")
+		_, _ = r2.Init(ctx, "order", "b-fail")
+		_, _ = r2.Init(ctx, "order", "c-1")
+
+		if _, err := r2.Fire(ctx, "order", "p-1", "pay", 1); err != nil {
+			t.Fatalf("p-1 Fire failed: %v", err)
+		}
+		cState, _ := r2.Load(ctx, "order", "c-1")
+		if cState.State != "pending" || cState.Version != 1 {
+			t.Fatalf("expected c-1 rolled back to pending@1, got %+v", cState)
+		}
+		if _, err := r2.Load(ctx, "order", "created-in-tx"); !errors.Is(err, core.ErrEntityNotFound) {
+			t.Fatalf("expected created-in-tx rolled back, got %v", err)
+		}
+	})
+
+	t.Run("InExternalTx respects overlay and ignores foreign scoped tx; non-comparable owner safe", func(t *testing.T) {
+		store := core.NewMemoryStore()
+		var dummyDB dummyDBTX
+		foreignScopedCtx := core.WithScopedTx(ctx, dummyDB, func() {})
+		if store.InExternalTx(foreignScopedCtx) {
+			t.Fatal("MemoryStore.InExternalTx must ignore foreign WithScopedTx")
+		}
+		if _, ok := core.TxFromContextForOwner(foreignScopedCtx, func() {}); ok {
+			t.Fatal("non-comparable owners must not match or panic")
+		}
+		if _, ok := core.TxFromContextForOwner(core.WithScopedTx(ctx, dummyDB, nil), "any"); ok {
+			t.Fatal("scoped tx with nil owner must not match arbitrary owner")
+		}
+		if core.IsManualTxContext(core.WithScopedTx(ctx, dummyDB, nil)) {
+			t.Fatal("scoped tx with nil owner must not report IsManualTxContext")
+		}
+
+		// Re-entrant Fire with WithAfterCommit inside MemoryStore OnTransitionTx must fail preflight cleanly.
+		m := newOrderMachine(t, nil)
+		var r *core.Runner[string, string, int]
+		var err error
+		r, err = core.NewRunner(store, m,
+			core.WithOnTransitionTx[string, string, int](func(txCtx context.Context, rec core.TransitionRecord, _ int) error {
+				if rec.EntityID == "re-ac" && rec.ToState == "paid" {
+					if !store.InExternalTx(txCtx) {
+						return errors.New("expected InExternalTx true inside overlay")
+					}
+					_, reErr := r.Fire(txCtx, "order", "re-ac", "ship", 1)
+					if !errors.Is(reErr, core.ErrAfterCommitInExternalTx) {
+						return fmt.Errorf("expected ErrAfterCommitInExternalTx, got %v", reErr)
+					}
+				}
+				return nil
+			}),
+			core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error { return nil }),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		_, _ = r.Init(ctx, "order", "re-ac")
+		if _, err := r.Fire(ctx, "order", "re-ac", "pay", 1); err != nil {
+			t.Fatalf("outer Fire failed: %v", err)
+		}
+		final, _ := r.Load(ctx, "order", "re-ac")
+		if final.State != "paid" || final.Version != 2 {
+			t.Fatalf("expected failed re-entrant Fire not to mutate overlay, got %+v", final)
+		}
+	})
 }
+
+type dummyDBTX struct{}
+
+func (dummyDBTX) ExecContext(context.Context, string, ...any) (sql.Result, error) { return nil, nil }
+func (dummyDBTX) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	return nil, nil
+}
+func (dummyDBTX) QueryRowContext(context.Context, string, ...any) *sql.Row { return nil }

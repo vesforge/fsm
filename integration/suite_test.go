@@ -495,4 +495,32 @@ func runFSMIntegrationSuite(
 			t.Fatalf("expected versions [3, 2] for desc limit=2 offset=1, got %+v", pagedDesc)
 		}
 	})
+
+	t.Run("case-sensitive entity IDs and microsecond timestamp round-trip", func(t *testing.T) {
+		reset(t)
+		m := buildOrderMachine(t)
+		runner, err := core.NewRunner(store, m)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		stUpper, err := runner.Init(ctx, "order", "AbC-1")
+		if err != nil {
+			t.Fatalf("Init AbC-1: %v", err)
+		}
+		stLower, err := runner.Init(ctx, "order", "abc-1")
+		if err != nil {
+			t.Fatalf("Init abc-1 (must be distinct from AbC-1): %v", err)
+		}
+		loadedUpper, err := runner.Load(ctx, "order", "AbC-1")
+		if err != nil {
+			t.Fatalf("Load AbC-1: %v", err)
+		}
+		if !stUpper.UpdatedAt.Equal(loadedUpper.UpdatedAt) {
+			t.Fatalf("timestamp round-trip mismatch: init=%v loaded=%v", stUpper.UpdatedAt, loadedUpper.UpdatedAt)
+		}
+		if stLower.EntityID != "abc-1" || loadedUpper.EntityID != "AbC-1" {
+			t.Fatalf("case-sensitive ID collision: upper=%+v lower=%+v", loadedUpper, stLower)
+		}
+	})
 }

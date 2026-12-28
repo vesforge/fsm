@@ -75,6 +75,9 @@ var (
 // DefaultAuditLimit is the default maximum number of records returned by Audit when Limit <= 0.
 const DefaultAuditLimit = 100
 
+// MaxAuditLimit is the upper bound enforced on AuditQuery.Limit across all stores.
+const MaxAuditLimit = 1000
+
 // ValidationError aggregates one or more validation failures from Builder.Validate or Builder.Build.
 type ValidationError struct {
 	Errors []error

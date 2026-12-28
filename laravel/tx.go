@@ -35,7 +35,7 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 		}
 	}()
 	conn = resolveDB(ctx, connection)
-	if conn == nil {
+	if conn == nil || conn.Pool() == nil {
 		return nil, ErrDatabaseUnavailable
 	}
 	return conn, nil
@@ -50,11 +50,21 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 // StoreFromContext, which binds extraction to the resolved connection pool.
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
-		if tx, ok := core.TxFromContext(ctx); ok {
-			return tx
+		if core.IsManualTxContext(ctx) {
+			if tx, ok := core.TxFromContext(ctx); ok {
+				return tx
+			}
 		}
 		conn, err := safeResolveDB(ctx, connection)
-		if err != nil || conn == nil || !conn.InTransaction() {
+		if err != nil || conn == nil {
+			return nil
+		}
+		if tx, ok := core.TxFromContextForOwner(ctx, conn.Pool()); ok {
+			if _, isLaravelDB := tx.(*db.DB); !isLaravelDB {
+				return tx
+			}
+		}
+		if !conn.InTransaction() {
 			return nil
 		}
 		return conn
@@ -67,8 +77,15 @@ func storeAndConnFromContext(ctx context.Context, cfg Config) (core.Store, *db.D
 		return nil, nil, err
 	}
 	extractor := func(callCtx context.Context) core.DBTX {
-		if tx, ok := core.TxFromContext(callCtx); ok {
-			return tx
+		if core.IsManualTxContext(callCtx) {
+			if tx, ok := core.TxFromContext(callCtx); ok {
+				return tx
+			}
+		}
+		if tx, ok := core.TxFromContextForOwner(callCtx, baseConn.Pool()); ok {
+			if _, isLaravelDB := tx.(*db.DB); !isLaravelDB {
+				return tx
+			}
 		}
 		callConn, err := safeResolveDB(callCtx, cfg.Connection)
 		if err != nil || callConn == nil || !callConn.InTransaction() {

@@ -25,6 +25,11 @@ type FSMStore struct {
 	store *Store
 }
 
+// InExternalTx reports whether ctx carries an active transaction for this store.
+func (s *FSMStore) InExternalTx(ctx context.Context) bool {
+	return s.store.txOrNil(ctx) != nil
+}
+
 // Create persists a new entity instance, returning core.ErrEntityAlreadyExists on duplicate key (Error 1062).
 // Uses a plain INSERT rather than INSERT IGNORE so strict length, NOT NULL, and JSON validation errors surface.
 func (s *FSMStore) Create(ctx context.Context, inst core.Instance) error {
@@ -112,10 +117,14 @@ func (s *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		}
 		defer func() { _ = tx.Rollback() }()
 		dbtx = tx
-		hookCtx = core.WithTx(ctx, tx)
+		hookCtx = core.WithScopedTx(ctx, tx, s.store.db)
 	} else {
 		dbtx = activeTx
-		hookCtx = core.WithTx(ctx, activeTx)
+		if core.IsManualTxContext(ctx) {
+			hookCtx = ctx
+		} else {
+			hookCtx = core.WithScopedTx(ctx, activeTx, s.store.db)
+		}
 	}
 
 	nowUTC := req.Now.UTC()
@@ -312,6 +321,8 @@ func (s *FSMStore) Audit(ctx context.Context, q core.AuditQuery) ([]core.Transit
 	limit := q.Limit
 	if limit <= 0 {
 		limit = DefaultAuditLimit
+	} else if limit > core.MaxAuditLimit {
+		limit = core.MaxAuditLimit
 	}
 	args = append(args, limit)
 
@@ -383,11 +394,15 @@ func scanTransitionRecord(rows *sql.Rows) (core.TransitionRecord, error) {
 	return rec, nil
 }
 
-func marshalMetadata(md map[string]string) ([]byte, error) {
+func marshalMetadata(md map[string]string) (string, error) {
 	if len(md) == 0 {
-		return []byte("{}"), nil
+		return "{}", nil
 	}
-	return json.Marshal(md)
+	b, err := json.Marshal(md)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func unmarshalMetadata(raw []byte) (map[string]string, error) {
@@ -410,27 +425,20 @@ func isDuplicateKeyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if checkDuplicateKeyNode(err) {
-		return true
+	if matched, decided := findStructuredMySQLError(err); decided {
+		return matched
 	}
-	if single := errors.Unwrap(err); single != nil && isDuplicateKeyError(single) {
-		return true
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, sub := range multi.Unwrap() {
-			if isDuplicateKeyError(sub) {
-				return true
-			}
-		}
-	}
-	return false
+	return checkDuplicateKeyMessage(err)
 }
 
-func checkDuplicateKeyNode(err error) bool {
+func findStructuredMySQLError(err error) (matched bool, decided bool) {
+	if err == nil {
+		return false, false
+	}
 	rv := reflect.ValueOf(err)
 	if rv.Kind() == reflect.Pointer {
 		if rv.IsNil() {
-			return false
+			return false, false
 		}
 		rv = rv.Elem()
 	}
@@ -439,21 +447,59 @@ func checkDuplicateKeyNode(err error) bool {
 			switch num.Kind() {
 			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 				if num.Uint() != 1062 {
-					return false
+					return false, true
 				}
-				return matchesSQLState23000(rv.FieldByName("SQLState"))
+				return matchesSQLState23000(rv.FieldByName("SQLState")), true
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 				if num.Int() != 1062 {
-					return false
+					return false, true
 				}
-				return matchesSQLState23000(rv.FieldByName("SQLState"))
+				return matchesSQLState23000(rv.FieldByName("SQLState")), true
 			}
 		}
 	}
+	if single := errors.Unwrap(err); single != nil {
+		if m, d := findStructuredMySQLError(single); d {
+			return m, true
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if m, d := findStructuredMySQLError(sub); d {
+				if m {
+					return true, true
+				}
+				decided = true
+			}
+		}
+		if decided {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func checkDuplicateKeyMessage(err error) bool {
+	if err == nil {
+		return false
+	}
 	msg := err.Error()
-	return strings.HasPrefix(msg, "Error 1062 (23000):") ||
+	if strings.HasPrefix(msg, "Error 1062 (23000):") ||
 		strings.HasPrefix(msg, "Error 1062:") ||
-		strings.Contains(msg, ": Error 1062 (23000):")
+		strings.Contains(msg, ": Error 1062 (23000):") {
+		return true
+	}
+	if single := errors.Unwrap(err); single != nil && checkDuplicateKeyMessage(single) {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if checkDuplicateKeyMessage(sub) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func matchesSQLState23000(field reflect.Value) bool {

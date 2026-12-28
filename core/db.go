@@ -32,7 +32,14 @@ type TxExtractor func(ctx context.Context) DBTX
 
 type txContextKey struct{}
 
-func isNilDBTX(tx DBTX) bool {
+type txContextValue struct {
+	tx     DBTX
+	owner  any
+	scoped bool
+}
+
+// IsNilDBTX reports whether tx is nil or holds a typed-nil value.
+func IsNilDBTX(tx DBTX) bool {
 	if tx == nil {
 		return true
 	}
@@ -45,25 +52,82 @@ func isNilDBTX(tx DBTX) bool {
 	}
 }
 
+func isNilAny(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // WithTx attaches an active database transaction to ctx.
 // Passing nil or a typed-nil DBTX clears any transaction previously attached to ctx.
 func WithTx(ctx context.Context, tx DBTX) context.Context {
-	if isNilDBTX(tx) {
+	if IsNilDBTX(tx) {
 		return context.WithValue(ctx, txContextKey{}, nil)
 	}
-	return context.WithValue(ctx, txContextKey{}, tx)
+	return context.WithValue(ctx, txContextKey{}, txContextValue{tx: tx})
 }
 
-// TxFromContext retrieves a non-nil transaction attached via WithTx.
+// WithScopedTx attaches a store-owned transaction scoped to owner so stores on
+// other database pools do not accidentally reuse it.
+func WithScopedTx(ctx context.Context, tx DBTX, owner any) context.Context {
+	if IsNilDBTX(tx) {
+		return context.WithValue(ctx, txContextKey{}, nil)
+	}
+	return context.WithValue(ctx, txContextKey{}, txContextValue{tx: tx, owner: owner, scoped: true})
+}
+
+// TxFromContext retrieves a non-nil transaction attached via WithTx or WithScopedTx.
 func TxFromContext(ctx context.Context) (DBTX, bool) {
 	if ctx == nil {
 		return nil, false
 	}
-	tx, ok := ctx.Value(txContextKey{}).(DBTX)
-	if !ok || isNilDBTX(tx) {
+	val, ok := ctx.Value(txContextKey{}).(txContextValue)
+	if !ok || IsNilDBTX(val.tx) {
 		return nil, false
 	}
-	return tx, true
+	return val.tx, true
+}
+
+// TxFromContextForOwner retrieves a transaction attached via WithTx (unscoped)
+// or via WithScopedTx matching owner.
+func TxFromContextForOwner(ctx context.Context, owner any) (DBTX, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	val, ok := ctx.Value(txContextKey{}).(txContextValue)
+	if !ok || IsNilDBTX(val.tx) {
+		return nil, false
+	}
+	if !val.scoped {
+		return val.tx, true
+	}
+	if owner == nil || val.owner == nil {
+		return nil, false
+	}
+	if !reflect.TypeOf(val.owner).Comparable() || !reflect.TypeOf(owner).Comparable() {
+		return nil, false
+	}
+	if val.owner != owner {
+		return nil, false
+	}
+	return val.tx, true
+}
+
+// IsManualTxContext reports whether ctx carries an unscoped caller transaction
+// attached via WithTx rather than a store-owned scoped transaction.
+func IsManualTxContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	val, ok := ctx.Value(txContextKey{}).(txContextValue)
+	return ok && !IsNilDBTX(val.tx) && !val.scoped
 }
 
 // ValidateSQLIdentifier checks that name is empty or matches [a-zA-Z_][a-zA-Z0-9_]*

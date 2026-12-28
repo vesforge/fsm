@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,7 +59,7 @@ func (cmd *diagramCommand) Run(_ context.Context, c *console.Console) error {
 	}
 
 	exporter, ok := cmd.cfg.Machines[target]
-	if !ok || exporter == nil {
+	if !ok || isNilExporter(exporter) {
 		return fmt.Errorf("fsm/laravel: unknown machine %q (available: %s)", target, strings.Join(names, ", "))
 	}
 
@@ -76,10 +77,23 @@ func (cmd *diagramCommand) Run(_ context.Context, c *console.Console) error {
 	return err
 }
 
+func isNilExporter(e DiagramExporter) bool {
+	if e == nil {
+		return true
+	}
+	rv := reflect.ValueOf(e)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func sortedMachineNames(machines map[string]DiagramExporter) []string {
 	names := make([]string, 0, len(machines))
 	for name, exporter := range machines {
-		if exporter == nil {
+		if isNilExporter(exporter) {
 			continue
 		}
 		names = append(names, name)
@@ -125,6 +139,8 @@ func (cmd *auditCommand) Run(ctx context.Context, c *console.Console) error {
 	limit := cmd.limit
 	if limit <= 0 {
 		limit = defaultAuditLimit
+	} else if limit > core.MaxAuditLimit {
+		limit = core.MaxAuditLimit
 	}
 
 	records, err := store.Audit(ctx, core.AuditQuery{

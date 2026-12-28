@@ -704,6 +704,9 @@ func TestRound2LaravelRegressions(t *testing.T) {
 		if pgDrv.commitCount() != 0 {
 			t.Fatalf("expected manual tx not committed, got %d commits", pgDrv.commitCount())
 		}
+		if pgDrv.txQueryCount() != 0 {
+			t.Fatalf("expected manual core.WithTx rejected BEFORE any SQL queries, got txQueries=%d", pgDrv.txQueryCount())
+		}
 	})
 
 	t.Run("AsCommitted participates in transaction and runs AfterCommit immediately", func(t *testing.T) {
@@ -765,6 +768,47 @@ func TestRound2LaravelRegressions(t *testing.T) {
 		}
 		if pgDrv.txQueryCount() != 0 || myDrv.queryCount() != 0 {
 			t.Fatalf("expected reporting AsCommitted isolated from default store, got pgTx=%d my=%d", pgDrv.txQueryCount(), myDrv.queryCount())
+		}
+	})
+
+	t.Run("manual WithTx laravel db honored and custom scheduler overrides validator", func(t *testing.T) {
+		txDB, err := db.From(appCtx).Begin(appCtx)
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		defer func() { _ = txDB.Rollback(appCtx) }()
+
+		manualCtx := core.WithTx(appCtx, txDB)
+		st, err := StoreFromContext(manualCtx, Config{})
+		if err != nil {
+			t.Fatalf("StoreFromContext: %v", err)
+		}
+		pgDrv.reset()
+		if _, err := st.Audit(manualCtx, core.AuditQuery{}); err != nil {
+			t.Fatalf("Audit in manual core.WithTx(txDB): %v", err)
+		}
+		if pgDrv.txQueryCount() == 0 {
+			t.Fatal("expected manual core.WithTx(*db.DB) to execute on transaction")
+		}
+
+		var customScheduled bool
+		r, err := NewRunner(appCtx, Config{}, m,
+			core.WithAfterCommitScheduler[string, string, struct{}](func(_ context.Context, run func(context.Context) error) error {
+				customScheduled = true
+				return run(context.Background())
+			}),
+			core.WithAfterCommit[string, string, struct{}](func(context.Context, core.TransitionRecord, struct{}) error {
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Fire(manualCtx, "order", "ord-override", "pay", struct{}{}); err != nil {
+			t.Fatalf("Fire with overridden scheduler failed: %v", err)
+		}
+		if !customScheduled {
+			t.Fatal("expected custom AfterCommit scheduler to override Laravel validator")
 		}
 	})
 }

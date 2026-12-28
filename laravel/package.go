@@ -105,18 +105,31 @@ func NewRunner[S comparable, E comparable, C any](ctx context.Context, cfg Confi
 	if err != nil {
 		return nil, err
 	}
-	scheduler := func(callCtx context.Context, run func(context.Context) error) error {
-		if _, inTx := core.TxFromContext(callCtx); inTx {
+	validate := func(callCtx context.Context) error {
+		if core.IsManualTxContext(callCtx) {
 			return core.ErrAfterCommitInExternalTx
 		}
 		callConn, err := safeResolveDB(callCtx, cfg.Connection)
 		if err != nil || callConn == nil || !callConn.InTransaction() || callConn.Pool() != baseConn.Pool() {
 			return core.ErrAfterCommitInExternalTx
 		}
-		return db.AfterCommit(callConn.Context(callCtx), run)
+		return nil
 	}
-	allOpts := make([]core.RunnerOption[S, E, C], 0, len(opts)+1)
-	allOpts = append(allOpts, core.WithAfterCommitScheduler[S, E, C](scheduler))
+	scheduler := func(callCtx context.Context, run func(context.Context) error) error {
+		if err := validate(callCtx); err != nil {
+			return err
+		}
+		callConn, err := safeResolveDB(callCtx, cfg.Connection)
+		if err != nil {
+			return core.ErrAfterCommitInExternalTx
+		}
+		return db.AfterCommit(core.WithTx(callConn.Context(callCtx), nil), run)
+	}
+	allOpts := make([]core.RunnerOption[S, E, C], 0, len(opts)+2)
+	allOpts = append(allOpts,
+		core.WithAfterCommitScheduler[S, E, C](scheduler),
+		core.WithAfterCommitValidator[S, E, C](validate),
+	)
 	allOpts = append(allOpts, opts...)
 	return core.NewRunner(st, m, allOpts...)
 }

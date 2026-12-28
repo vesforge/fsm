@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 )
@@ -64,33 +65,118 @@ func (s *MemoryStore) lockEntity(key entityKey) func() {
 	}
 }
 
+type memoryOverlayKey struct{}
+
+type memoryOverlay struct {
+	mu          sync.Mutex
+	store       *MemoryStore
+	instances   map[entityKey]Instance
+	transitions []memoryTransition
+	heldKeys    map[entityKey]bool
+	unlocks     []func()
+}
+
+func (s *MemoryStore) overlayFromContext(ctx context.Context) *memoryOverlay {
+	if ctx == nil {
+		return nil
+	}
+	ov, ok := ctx.Value(memoryOverlayKey{}).(*memoryOverlay)
+	if !ok || ov == nil || ov.store != s {
+		return nil
+	}
+	return ov
+}
+
+func (s *MemoryStore) acquireOverlayKey(ov *memoryOverlay, key entityKey) {
+	ov.mu.Lock()
+	alreadyHeld := ov.heldKeys[key]
+	ov.mu.Unlock()
+	if alreadyHeld {
+		return
+	}
+	unlock := s.lockEntity(key)
+	ov.mu.Lock()
+	if ov.heldKeys[key] {
+		ov.mu.Unlock()
+		unlock()
+		return
+	}
+	ov.heldKeys[key] = true
+	ov.unlocks = append(ov.unlocks, unlock)
+	ov.mu.Unlock()
+}
+
+// InExternalTx reports whether ctx carries an active overlay for this store or
+// a manual transaction attached via WithTx.
+func (s *MemoryStore) InExternalTx(ctx context.Context) bool {
+	return s.overlayFromContext(ctx) != nil || IsManualTxContext(ctx)
+}
+
 // Create inserts a new entity instance, returning ErrEntityAlreadyExists on conflict.
-func (s *MemoryStore) Create(_ context.Context, inst Instance) error {
+// When ctx carries an active transaction overlay for this store, the instance is staged
+// in the overlay so concurrent readers cannot observe it before commit and rollback removes it.
+func (s *MemoryStore) Create(ctx context.Context, inst Instance) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	key := entityKey{entityType: inst.EntityType, entityID: inst.EntityID}
+	stored := inst
+	stored.Metadata = cloneMetadata(inst.Metadata)
+	stored.CreatedAt = inst.CreatedAt.UTC()
+	stored.UpdatedAt = inst.UpdatedAt.UTC()
+
+	if ov := s.overlayFromContext(ctx); ov != nil {
+		s.acquireOverlayKey(ov, key)
+		ov.mu.Lock()
+		_, existsOv := ov.instances[key]
+		s.mu.Lock()
+		_, existsStore := s.instances[key]
+		s.mu.Unlock()
+		if existsOv || existsStore {
+			ov.mu.Unlock()
+			return fmt.Errorf("%w: %s/%s", ErrEntityAlreadyExists, inst.EntityType, inst.EntityID)
+		}
+		ov.instances[key] = stored
+		ov.mu.Unlock()
+		return nil
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := entityKey{entityType: inst.EntityType, entityID: inst.EntityID}
 	if s.instances == nil {
 		s.instances = make(map[entityKey]Instance)
 	}
 	if _, exists := s.instances[key]; exists {
 		return fmt.Errorf("%w: %s/%s", ErrEntityAlreadyExists, inst.EntityType, inst.EntityID)
 	}
-
-	stored := inst
-	stored.Metadata = cloneMetadata(inst.Metadata)
-	stored.CreatedAt = inst.CreatedAt.UTC()
-	stored.UpdatedAt = inst.UpdatedAt.UTC()
 	s.instances[key] = stored
 	return nil
 }
 
 // Load fetches an entity instance by type and ID, returning ErrEntityNotFound if absent.
-func (s *MemoryStore) Load(_ context.Context, entityType, entityID string) (Instance, error) {
+func (s *MemoryStore) Load(ctx context.Context, entityType, entityID string) (Instance, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return Instance{}, err
+		}
+	}
+	key := entityKey{entityType: entityType, entityID: entityID}
+	if ov := s.overlayFromContext(ctx); ov != nil {
+		ov.mu.Lock()
+		inst, ok := ov.instances[key]
+		ov.mu.Unlock()
+		if ok {
+			inst.Metadata = cloneMetadata(inst.Metadata)
+			return inst, nil
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	inst, ok := s.instances[entityKey{entityType: entityType, entityID: entityID}]
+	inst, ok := s.instances[key]
 	if !ok {
 		return Instance{}, fmt.Errorf("%w: %s/%s", ErrEntityNotFound, entityType, entityID)
 	}
@@ -99,22 +185,58 @@ func (s *MemoryStore) Load(_ context.Context, entityType, entityID string) (Inst
 }
 
 // Transition atomically updates the instance version/state and appends a TransitionRecord.
-// Concurrent transitions on the same entity are serialized so only the winning goroutine
-// executes txHook, and Load/Audit inside txHook observe the updated state and record.
-// If txHook returns an error, both the instance update and audit entry are rolled back.
+// Concurrent transitions on the same entity are serialized; uncommitted writes stay isolated
+// in a per-transaction overlay until txHook succeeds so concurrent readers never see dirty state
+// and re-entrant transitions on the same entity do not deadlock.
 func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txHook TransitionHook) (TransitionResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return TransitionResult{}, err
+		}
+	}
 	key := entityKey{entityType: req.EntityType, entityID: req.EntityID}
-	unlock := s.lockEntity(key)
-	defer unlock()
+	parentOv := s.overlayFromContext(ctx)
+	isRoot := parentOv == nil
 
-	s.mu.Lock()
-	cur, ok := s.instances[key]
-	if !ok {
+	var ov *memoryOverlay
+	if isRoot {
+		unlock := s.lockEntity(key)
+		ov = &memoryOverlay{
+			store:     s,
+			instances: make(map[entityKey]Instance),
+			heldKeys:  map[entityKey]bool{key: true},
+			unlocks:   []func(){unlock},
+		}
+		defer func() {
+			ov.mu.Lock()
+			unlocks := ov.unlocks
+			ov.unlocks = nil
+			ov.heldKeys = nil
+			ov.mu.Unlock()
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+		}()
+	} else {
+		ov = parentOv
+		s.acquireOverlayKey(ov, key)
+	}
+
+	var cur Instance
+	var ok bool
+	ov.mu.Lock()
+	if staged, found := ov.instances[key]; found {
+		cur, ok = staged, true
+	} else {
+		s.mu.Lock()
+		cur, ok = s.instances[key]
 		s.mu.Unlock()
+	}
+	ov.mu.Unlock()
+	if !ok {
 		return TransitionResult{}, fmt.Errorf("%w: %s/%s", ErrEntityNotFound, req.EntityType, req.EntityID)
 	}
 	if cur.Version != req.ExpectedVersion || (req.FromState != "" && cur.CurrentState != req.FromState) {
-		s.mu.Unlock()
 		return TransitionResult{}, fmt.Errorf("%w: expected %s@%d, got %s@%d", ErrVersionConflict, req.FromState, req.ExpectedVersion, cur.CurrentState, cur.Version)
 	}
 
@@ -126,7 +248,6 @@ func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txH
 		nextMetadata = cloneMetadata(req.InstanceMetadata)
 	}
 
-	prevInst := cur
 	updated := Instance{
 		EntityType:   cur.EntityType,
 		EntityID:     cur.EntityID,
@@ -150,37 +271,52 @@ func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txH
 		CreatedAt:  nowUTC,
 	}
 
-	s.nextSeq++
-	seq := s.nextSeq
-	s.instances[key] = updated
-	s.transitions = append(s.transitions, memoryTransition{seq: seq, rec: rec})
-	s.mu.Unlock()
+	ov.mu.Lock()
+	var prevInstances map[entityKey]Instance
+	var prevTrLen int
+	if txHook != nil {
+		prevInstances = maps.Clone(ov.instances)
+		prevTrLen = len(ov.transitions)
+	}
+	ov.instances[key] = updated
+	ov.transitions = append(ov.transitions, memoryTransition{rec: rec})
+	ov.mu.Unlock()
 
 	if txHook != nil {
+		hookCtx := context.WithValue(ctx, memoryOverlayKey{}, ov)
+		hookRec := rec
+		hookRec.Metadata = cloneMetadata(rec.Metadata)
 		committed := false
 		defer func() {
 			if committed {
 				return
 			}
-			s.mu.Lock()
-			s.instances[key] = prevInst
-			for i := len(s.transitions) - 1; i >= 0; i-- {
-				if s.transitions[i].seq == seq {
-					s.transitions = append(s.transitions[:i], s.transitions[i+1:]...)
-					break
-				}
-			}
-			s.mu.Unlock()
+			ov.mu.Lock()
+			ov.instances = prevInstances
+			clear(ov.transitions[prevTrLen:])
+			ov.transitions = ov.transitions[:prevTrLen]
+			ov.mu.Unlock()
 		}()
-		hookRec := rec
-		hookRec.Metadata = cloneMetadata(rec.Metadata)
-		if err := txHook(ctx, hookRec); err != nil {
+		if err := txHook(hookCtx, hookRec); err != nil {
 			return TransitionResult{}, err
 		}
 		committed = true
 	}
 
-	_, inExternalTx := TxFromContext(ctx)
+	if isRoot {
+		ov.mu.Lock()
+		s.mu.Lock()
+		for k, inst := range ov.instances {
+			s.instances[k] = inst
+		}
+		for _, tr := range ov.transitions {
+			s.nextSeq++
+			tr.seq = s.nextSeq
+			s.transitions = append(s.transitions, tr)
+		}
+		s.mu.Unlock()
+		ov.mu.Unlock()
+	}
 
 	outInst := updated
 	outInst.Metadata = cloneMetadata(updated.Metadata)
@@ -189,19 +325,32 @@ func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txH
 	return TransitionResult{
 		Instance:  outInst,
 		Record:    outRec,
-		Committed: !inExternalTx,
+		Committed: isRoot && !IsManualTxContext(ctx),
 	}, nil
 }
 
 // Audit returns transition records matching q in deterministic order.
 // When both EntityType and EntityID are provided, records are ordered by version.
 // Otherwise, records are ordered by created_at and id.
-func (s *MemoryStore) Audit(_ context.Context, q AuditQuery) ([]TransitionRecord, error) {
+func (s *MemoryStore) Audit(ctx context.Context, q AuditQuery) ([]TransitionRecord, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	combined := make([]memoryTransition, len(s.transitions))
+	copy(combined, s.transitions)
+	s.mu.Unlock()
+
+	if ov := s.overlayFromContext(ctx); ov != nil {
+		ov.mu.Lock()
+		combined = append(combined, ov.transitions...)
+		ov.mu.Unlock()
+	}
 
 	var filtered []TransitionRecord
-	for _, entry := range s.transitions {
+	for _, entry := range combined {
 		rec := entry.rec
 		if q.EntityType != "" && rec.EntityType != q.EntityType {
 			continue
@@ -253,6 +402,8 @@ func (s *MemoryStore) Audit(_ context.Context, q AuditQuery) ([]TransitionRecord
 	limit := q.Limit
 	if limit <= 0 {
 		limit = DefaultAuditLimit
+	} else if limit > MaxAuditLimit {
+		limit = MaxAuditLimit
 	}
 	if len(filtered) > limit {
 		filtered = filtered[:limit]

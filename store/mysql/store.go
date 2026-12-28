@@ -56,12 +56,12 @@ func New(db *sql.DB, opts ...Option) (*Store, error) {
 	}
 	s := &Store{
 		db: db,
-		txExtractor: func(ctx context.Context) core.DBTX {
-			if tx, ok := core.TxFromContext(ctx); ok {
-				return tx
-			}
-			return nil
-		},
+	}
+	s.txExtractor = func(ctx context.Context) core.DBTX {
+		if tx, ok := core.TxFromContextForOwner(ctx, s.db); ok {
+			return tx
+		}
+		return nil
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -112,7 +112,7 @@ func (s *Store) txOrDB(ctx context.Context) core.DBTX {
 
 func (s *Store) txOrNil(ctx context.Context) core.DBTX {
 	if s.txExtractor != nil {
-		if tx := s.txExtractor(ctx); tx != nil {
+		if tx := s.txExtractor(ctx); !core.IsNilDBTX(tx) {
 			return tx
 		}
 	}
