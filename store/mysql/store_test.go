@@ -800,4 +800,24 @@ func TestFSMAudit(t *testing.T) {
 			t.Fatalf("unexpected audit record: %+v", recs[0])
 		}
 	})
+
+	t.Run("clamps limit at core.MaxAuditLimit", func(t *testing.T) {
+		var gotLimit any
+		state := &mockDBState{
+			queryFn: func(_ string, args []driver.NamedValue, _ bool) (driver.Rows, error) {
+				if len(args) > 0 {
+					gotLimit = args[len(args)-1].Value
+				}
+				return &mockRows{cols: cols}, nil
+			},
+		}
+		db := newMockSQLDB(t, state)
+		store, _ := New(db)
+		if _, err := store.FSM().Audit(context.Background(), core.AuditQuery{Limit: core.MaxAuditLimit + 500}); err != nil {
+			t.Fatalf("Audit max limit: %v", err)
+		}
+		if gotLimit != int64(core.MaxAuditLimit) {
+			t.Fatalf("expected clamped limit %d, got %v", core.MaxAuditLimit, gotLimit)
+		}
+	})
 }

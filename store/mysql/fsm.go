@@ -483,6 +483,9 @@ func checkDuplicateKeyMessage(err error) bool {
 	if err == nil {
 		return false
 	}
+	if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return false
+	}
 	msg := err.Error()
 	if strings.HasPrefix(msg, "Error 1062 (23000):") ||
 		strings.HasPrefix(msg, "Error 1062:") ||

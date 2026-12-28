@@ -569,6 +569,14 @@ func TestAuditFiltersAndOrdering(t *testing.T) {
 		t.Fatalf("expected default limit arg %d, got %+v", DefaultAuditLimit, capturedArgs)
 	}
 
+	// Verify Limit above core.MaxAuditLimit is clamped.
+	if _, err := store.FSM().Audit(context.Background(), core.AuditQuery{Limit: core.MaxAuditLimit + 500}); err != nil {
+		t.Fatalf("Audit max limit: %v", err)
+	}
+	if len(capturedArgs) != 1 || capturedArgs[0].Value != int64(core.MaxAuditLimit) {
+		t.Fatalf("expected clamped limit arg %d, got %+v", core.MaxAuditLimit, capturedArgs)
+	}
+
 	// Empty JSON object unmarshals to nil.
 	if md, err := unmarshalMetadata([]byte(`{}`)); err != nil || md != nil {
 		t.Fatalf("expected nil metadata for empty JSON object, got %#v err=%v", md, err)

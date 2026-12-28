@@ -440,11 +440,11 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 				return FireResult[S, E]{}, ErrAfterCommitInExternalTx
 			}
 			if sErr := r.afterCommitScheduler(ctx, runHooks); sErr != nil {
-				if errors.Is(sErr, ErrAfterCommitInExternalTx) {
-					return FireResult[S, E]{}, sErr
-				}
 				if errors.Is(sErr, ErrAfterCommit) {
 					return fireResult, sErr
+				}
+				if errors.Is(sErr, ErrAfterCommitInExternalTx) {
+					return FireResult[S, E]{}, sErr
 				}
 				return FireResult[S, E]{}, fmt.Errorf("%w: %w", ErrAfterCommit, sErr)
 			}

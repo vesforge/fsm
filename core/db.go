@@ -40,16 +40,7 @@ type txContextValue struct {
 
 // IsNilDBTX reports whether tx is nil or holds a typed-nil value.
 func IsNilDBTX(tx DBTX) bool {
-	if tx == nil {
-		return true
-	}
-	rv := reflect.ValueOf(tx)
-	switch rv.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return rv.IsNil()
-	default:
-		return false
-	}
+	return isNilAny(tx)
 }
 
 func isNilAny(v any) bool {
@@ -108,10 +99,10 @@ func TxFromContextForOwner(ctx context.Context, owner any) (DBTX, bool) {
 	if !val.scoped {
 		return val.tx, true
 	}
-	if owner == nil || val.owner == nil {
+	if isNilAny(owner) || isNilAny(val.owner) {
 		return nil, false
 	}
-	if !reflect.TypeOf(val.owner).Comparable() || !reflect.TypeOf(owner).Comparable() {
+	if !reflect.ValueOf(val.owner).Comparable() || !reflect.ValueOf(owner).Comparable() {
 		return nil, false
 	}
 	if val.owner != owner {

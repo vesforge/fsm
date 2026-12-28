@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"strings"
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -53,7 +54,11 @@ func TestMySQLIntegration(t *testing.T) {
 
 	t.Run("interpolateParams=true metadata JSON string binding", func(t *testing.T) {
 		reset(t)
-		ipDB, err := sql.Open("mysql", dsn+"&interpolateParams=true")
+		sep := "&"
+		if !strings.Contains(dsn, "?") {
+			sep = "?"
+		}
+		ipDB, err := sql.Open("mysql", dsn+sep+"interpolateParams=true")
 		if err != nil {
 			t.Fatalf("sql.Open interpolateParams=true: %v", err)
 		}
@@ -70,8 +75,25 @@ func TestMySQLIntegration(t *testing.T) {
 		if _, err := r.Init(ctx, "order", "ip-1", core.WithInitialMetadata(map[string]string{"k": "v"})); err != nil {
 			t.Fatalf("Init under interpolateParams=true: %v", err)
 		}
-		if _, err := r.Fire(ctx, "order", "ip-1", eventPay, orderCtx{allow: true}, core.WithTransitionMetadata(map[string]string{"by": "it"})); err != nil {
+		if _, err := r.Fire(ctx, "order", "ip-1", eventPay, orderCtx{allow: true},
+			core.WithInstanceMetadata(map[string]string{"stage": "paid"}),
+			core.WithTransitionMetadata(map[string]string{"by": "it"}),
+		); err != nil {
 			t.Fatalf("Fire under interpolateParams=true: %v", err)
+		}
+		loaded, err := r.Load(ctx, "order", "ip-1")
+		if err != nil {
+			t.Fatalf("Load under interpolateParams=true: %v", err)
+		}
+		if loaded.Metadata["stage"] != "paid" {
+			t.Fatalf("expected instance metadata stage=paid, got %+v", loaded.Metadata)
+		}
+		recs, err := r.Audit(ctx, "order", "ip-1")
+		if err != nil {
+			t.Fatalf("Audit under interpolateParams=true: %v", err)
+		}
+		if len(recs) != 1 || recs[0].Metadata["by"] != "it" {
+			t.Fatalf("expected audit metadata by=it, got %+v", recs)
 		}
 	})
 }

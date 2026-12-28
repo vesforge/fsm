@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -284,6 +285,17 @@ func TestAuditCommand(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "No transitions found.") {
 			t.Fatalf("expected empty notice on stderr, got: %q", stderr)
+		}
+	})
+
+	t.Run("clamps limit at core.MaxAuditLimit", func(t *testing.T) {
+		capturing := &limitCapturingStore{}
+		cmd := &auditCommand{storeOverride: capturing}
+		if _, _, err := runCommandWithFlags(t, cmd, "-limit", strconv.Itoa(core.MaxAuditLimit+500)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if capturing.lastLimit != core.MaxAuditLimit {
+			t.Fatalf("expected clamped limit %d, got %d", core.MaxAuditLimit, capturing.lastLimit)
 		}
 	})
 
@@ -815,6 +827,22 @@ func TestRound2LaravelRegressions(t *testing.T) {
 
 type externalTxMemoryStore struct {
 	inner *core.MemoryStore
+}
+
+type limitCapturingStore struct {
+	lastLimit int
+}
+
+func (s *limitCapturingStore) Create(context.Context, core.Instance) error { return nil }
+func (s *limitCapturingStore) Load(context.Context, string, string) (core.Instance, error) {
+	return core.Instance{}, core.ErrEntityNotFound
+}
+func (s *limitCapturingStore) Transition(context.Context, core.TransitionRequest, core.TransitionHook) (core.TransitionResult, error) {
+	return core.TransitionResult{}, nil
+}
+func (s *limitCapturingStore) Audit(_ context.Context, q core.AuditQuery) ([]core.TransitionRecord, error) {
+	s.lastLimit = q.Limit
+	return nil, nil
 }
 
 func (s *externalTxMemoryStore) Create(ctx context.Context, inst core.Instance) error {

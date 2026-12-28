@@ -937,6 +937,201 @@ func TestMemoryStorePanicRollbackFromStateAndZeroValue(t *testing.T) {
 	})
 }
 
+func TestMemoryStoreAuditMaxLimitAndOverlaySafety(t *testing.T) {
+	ctx := context.Background()
+	store := core.NewMemoryStore()
+	m := newOrderMachine(t, nil)
+	r, err := core.NewRunner(store, m)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	// Clamp Audit Limit at core.MaxAuditLimit.
+	if _, err := r.Init(ctx, "order", "limit-1"); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if _, err := r.Fire(ctx, "order", "limit-1", "pay", 1); err != nil {
+		t.Fatalf("Fire pay: %v", err)
+	}
+	for i := 0; i < core.MaxAuditLimit+10; i++ {
+		if _, err := r.Fire(ctx, "order", "limit-1", "retry", 1); err != nil {
+			t.Fatalf("Fire retry %d: %v", i, err)
+		}
+	}
+	recs, err := store.Audit(ctx, core.AuditQuery{
+		EntityType: "order",
+		EntityID:   "limit-1",
+		Limit:      core.MaxAuditLimit + 500,
+	})
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	if len(recs) != core.MaxAuditLimit {
+		t.Fatalf("expected Audit clamped to MaxAuditLimit=%d, got %d", core.MaxAuditLimit, len(recs))
+	}
+
+	// Concurrent overlay Create vs non-overlay Create on same entity must not both succeed.
+	if _, err := r.Init(ctx, "order", "parent-create"); err != nil {
+		t.Fatalf("Init parent-create: %v", err)
+	}
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	var overlayErr, externalErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := store.Transition(ctx, core.TransitionRequest{
+			TransitionID:    "tr-ov-create",
+			EntityType:      "order",
+			EntityID:        "parent-create",
+			FromState:       "pending",
+			Event:           "pay",
+			ToState:         "paid",
+			ExpectedVersion: 1,
+			Now:             time.Now().UTC(),
+		}, func(txCtx context.Context, _ core.TransitionRecord) error {
+			overlayErr = store.Create(txCtx, core.Instance{
+				EntityType:   "order",
+				EntityID:     "race-child",
+				CurrentState: "from-overlay",
+				Version:      1,
+			})
+			close(entered)
+			<-proceed
+			return nil
+		})
+		if err != nil {
+			t.Errorf("overlay Transition: %v", err)
+		}
+	}()
+	<-entered
+	extDone := make(chan struct{})
+	go func() {
+		defer close(extDone)
+		externalErr = store.Create(ctx, core.Instance{
+			EntityType:   "order",
+			EntityID:     "race-child",
+			CurrentState: "from-external",
+			Version:      1,
+		})
+	}()
+	select {
+	case <-extDone:
+		t.Fatal("non-overlay Create must wait for overlay lock on same entity")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(proceed)
+	wg.Wait()
+	<-extDone
+	if overlayErr != nil || !errors.Is(externalErr, core.ErrEntityAlreadyExists) {
+		t.Fatalf("expected overlay=nil external=ErrEntityAlreadyExists, got overlay=%v external=%v", overlayErr, externalErr)
+	}
+	gotChild, err := store.Load(ctx, "order", "race-child")
+	if err != nil || gotChild.CurrentState != "from-overlay" {
+		t.Fatalf("unexpected race-child state: %+v err=%v", gotChild, err)
+	}
+
+	// Concurrent goroutines sharing hookCtx on an unheld key must not deadlock,
+	// and using stale hookCtx after root finishes must not panic or leak locks.
+	if _, err := r.Init(ctx, "order", "shared-a"); err != nil {
+		t.Fatalf("Init shared-a: %v", err)
+	}
+	if _, err := r.Init(ctx, "order", "shared-b"); err != nil {
+		t.Fatalf("Init shared-b: %v", err)
+	}
+	var staleHookCtx context.Context
+	_, err = store.Transition(ctx, core.TransitionRequest{
+		TransitionID:    "tr-shared-root",
+		EntityType:      "order",
+		EntityID:        "shared-a",
+		FromState:       "pending",
+		Event:           "pay",
+		ToState:         "paid",
+		ExpectedVersion: 1,
+		Now:             time.Now().UTC(),
+	}, func(txCtx context.Context, _ core.TransitionRecord) error {
+		staleHookCtx = txCtx
+		var g sync.WaitGroup
+		g.Add(2)
+		for i := range 2 {
+			go func(idx int) {
+				defer g.Done()
+				_ = store.Create(txCtx, core.Instance{
+					EntityType:   "order",
+					EntityID:     "shared-target",
+					CurrentState: fmt.Sprintf("g-%d", idx),
+					Version:      1,
+				})
+			}(i)
+		}
+		g.Wait()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("shared-a Transition: %v", err)
+	}
+	if err := store.Create(staleHookCtx, core.Instance{
+		EntityType:   "order",
+		EntityID:     "after-close",
+		CurrentState: "pending",
+		Version:      1,
+	}); err != nil {
+		t.Fatalf("Create with stale hookCtx should fall back safely: %v", err)
+	}
+	if _, err := store.Load(ctx, "order", "after-close"); err != nil {
+		t.Fatalf("after-close instance should be persisted: %v", err)
+	}
+}
+
+func TestTxFromContextForOwnerEdgeCasesAndSchedulerErrorPrecedence(t *testing.T) {
+	ctx := context.Background()
+	var dummyDB dummyDBTX
+
+	// Two typed-nil owners must not match each other.
+	var nilOwnerA *sql.DB
+	var nilOwnerB *sql.DB
+	scopedNil := core.WithScopedTx(ctx, dummyDB, nilOwnerA)
+	if _, ok := core.TxFromContextForOwner(scopedNil, nilOwnerB); ok {
+		t.Fatal("typed-nil owners must not match in TxFromContextForOwner")
+	}
+
+	// Struct wrapping an uncomparable dynamic interface value must not panic.
+	type wrappedOwner struct{ x any }
+	uncompA := wrappedOwner{x: func() {}}
+	uncompB := wrappedOwner{x: func() {}}
+	scopedUncomp := core.WithScopedTx(ctx, dummyDB, uncompA)
+	if _, ok := core.TxFromContextForOwner(scopedUncomp, uncompB); ok {
+		t.Fatal("uncomparable wrapped owner must return false without panicking")
+	}
+
+	// Sync scheduler returning an error wrapping both ErrAfterCommit and ErrAfterCommitInExternalTx
+	// must preserve the committed FireResult.
+	store := core.NewMemoryStore()
+	m := newOrderMachine(t, nil)
+	r, err := core.NewRunner(store, m,
+		core.WithAfterCommitScheduler[string, string, int](func(sCtx context.Context, run func(context.Context) error) error {
+			return run(sCtx)
+		}),
+		core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error {
+			return fmt.Errorf("hook wrapped: %w", core.ErrAfterCommitInExternalTx)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if _, err := r.Init(ctx, "order", "sched-1"); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	res, err := r.Fire(core.WithTx(ctx, dummyDB), "order", "sched-1", "pay", 1)
+	if !errors.Is(err, core.ErrAfterCommit) {
+		t.Fatalf("expected ErrAfterCommit, got %v", err)
+	}
+	if res.Instance.State != "paid" || res.Instance.Version != 2 {
+		t.Fatalf("expected committed FireResult preserved, got %+v", res)
+	}
+}
+
 type dummyDBTX struct{}
 
 func (dummyDBTX) ExecContext(context.Context, string, ...any) (sql.Result, error) { return nil, nil }
