@@ -14,12 +14,11 @@ type entityKey struct {
 }
 
 type entityLock struct {
-	mu   sync.Mutex
+	sem  chan struct{}
 	refs int
 }
 
 type memoryTransition struct {
-	seq uint64
 	rec TransitionRecord
 }
 
@@ -29,7 +28,6 @@ type MemoryStore struct {
 	keyLocks    map[entityKey]*entityLock
 	instances   map[entityKey]Instance
 	transitions []memoryTransition
-	nextSeq     uint64
 }
 
 // NewMemoryStore constructs an empty MemoryStore.
@@ -40,22 +38,20 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-func (s *MemoryStore) lockEntity(key entityKey) func() {
+func (s *MemoryStore) lockEntity(ctx context.Context, key entityKey) (func(), error) {
 	s.mu.Lock()
 	if s.keyLocks == nil {
 		s.keyLocks = make(map[entityKey]*entityLock)
 	}
 	el, ok := s.keyLocks[key]
 	if !ok {
-		el = &entityLock{}
+		el = &entityLock{sem: make(chan struct{}, 1)}
 		s.keyLocks[key] = el
 	}
 	el.refs++
 	s.mu.Unlock()
 
-	el.mu.Lock()
-	return func() {
-		el.mu.Unlock()
+	release := func() {
 		s.mu.Lock()
 		el.refs--
 		if el.refs == 0 {
@@ -63,6 +59,17 @@ func (s *MemoryStore) lockEntity(key entityKey) func() {
 		}
 		s.mu.Unlock()
 	}
+
+	select {
+	case el.sem <- struct{}{}:
+	case <-ctx.Done():
+		release()
+		return nil, ctx.Err()
+	}
+	return func() {
+		<-el.sem
+		release()
+	}, nil
 }
 
 type memoryOverlayKey struct{}
@@ -95,20 +102,24 @@ func (s *MemoryStore) overlayFromContext(ctx context.Context) *memoryOverlay {
 	return ov
 }
 
-func (s *MemoryStore) acquireOverlayKey(ov *memoryOverlay, key entityKey) bool {
+func (s *MemoryStore) acquireOverlayKey(ctx context.Context, ov *memoryOverlay, key entityKey) (bool, error) {
 	for {
 		ov.mu.Lock()
 		if ov.closed {
 			ov.mu.Unlock()
-			return false
+			return false, nil
 		}
 		if ov.heldKeys[key] {
 			ov.mu.Unlock()
-			return true
+			return true, nil
 		}
 		if waitCh, busy := ov.acquiring[key]; busy {
 			ov.mu.Unlock()
-			<-waitCh
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
 			continue
 		}
 		if ov.acquiring == nil {
@@ -118,20 +129,24 @@ func (s *MemoryStore) acquireOverlayKey(ov *memoryOverlay, key entityKey) bool {
 		ov.acquiring[key] = waitCh
 		ov.mu.Unlock()
 
-		unlock := s.lockEntity(key)
+		unlock, lockErr := s.lockEntity(ctx, key)
 
 		ov.mu.Lock()
 		delete(ov.acquiring, key)
 		close(waitCh)
+		if lockErr != nil {
+			ov.mu.Unlock()
+			return false, lockErr
+		}
 		if ov.closed {
 			ov.mu.Unlock()
 			unlock()
-			return false
+			return false, nil
 		}
 		ov.heldKeys[key] = true
 		ov.unlocks = append(ov.unlocks, unlock)
 		ov.mu.Unlock()
-		return true
+		return true, nil
 	}
 }
 
@@ -145,10 +160,11 @@ func (s *MemoryStore) InExternalTx(ctx context.Context) bool {
 // When ctx carries an active transaction overlay for this store, the instance is staged
 // in the overlay so concurrent readers cannot observe it before commit and rollback removes it.
 func (s *MemoryStore) Create(ctx context.Context, inst Instance) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	key := entityKey{entityType: inst.EntityType, entityID: inst.EntityID}
 	stored := inst
@@ -156,25 +172,34 @@ func (s *MemoryStore) Create(ctx context.Context, inst Instance) error {
 	stored.CreatedAt = inst.CreatedAt.UTC()
 	stored.UpdatedAt = inst.UpdatedAt.UTC()
 
-	if ov := s.overlayFromContext(ctx); ov != nil && s.acquireOverlayKey(ov, key) {
-		ov.mu.Lock()
-		if !ov.closed {
-			_, existsOv := ov.instances[key]
-			s.mu.Lock()
-			_, existsStore := s.instances[key]
-			s.mu.Unlock()
-			if existsOv || existsStore {
-				ov.mu.Unlock()
-				return fmt.Errorf("%w: %s/%s", ErrEntityAlreadyExists, inst.EntityType, inst.EntityID)
-			}
-			ov.instances[key] = stored
-			ov.mu.Unlock()
-			return nil
+	if ov := s.overlayFromContext(ctx); ov != nil {
+		acquired, acqErr := s.acquireOverlayKey(ctx, ov, key)
+		if acqErr != nil {
+			return acqErr
 		}
-		ov.mu.Unlock()
+		if acquired {
+			ov.mu.Lock()
+			if !ov.closed {
+				_, existsOv := ov.instances[key]
+				s.mu.Lock()
+				_, existsStore := s.instances[key]
+				s.mu.Unlock()
+				if existsOv || existsStore {
+					ov.mu.Unlock()
+					return fmt.Errorf("%w: %s/%s", ErrEntityAlreadyExists, inst.EntityType, inst.EntityID)
+				}
+				ov.instances[key] = stored
+				ov.mu.Unlock()
+				return nil
+			}
+			ov.mu.Unlock()
+		}
 	}
 
-	unlock := s.lockEntity(key)
+	unlock, lockErr := s.lockEntity(ctx, key)
+	if lockErr != nil {
+		return lockErr
+	}
 	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -222,22 +247,32 @@ func (s *MemoryStore) Load(ctx context.Context, entityType, entityID string) (In
 // in a per-transaction overlay until txHook succeeds so concurrent readers never see dirty state
 // and re-entrant transitions on the same entity do not deadlock.
 func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txHook TransitionHook) (TransitionResult, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return TransitionResult{}, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return TransitionResult{}, err
 	}
 	key := entityKey{entityType: req.EntityType, entityID: req.EntityID}
 	parentOv := s.overlayFromContext(ctx)
 	isRoot := parentOv == nil
-	if !isRoot && !s.acquireOverlayKey(parentOv, key) {
-		isRoot = true
-		parentOv = nil
+	if !isRoot {
+		acquired, acqErr := s.acquireOverlayKey(ctx, parentOv, key)
+		if acqErr != nil {
+			return TransitionResult{}, acqErr
+		}
+		if !acquired {
+			isRoot = true
+			parentOv = nil
+		}
 	}
 
 	var ov *memoryOverlay
 	if isRoot {
-		unlock := s.lockEntity(key)
+		unlock, lockErr := s.lockEntity(ctx, key)
+		if lockErr != nil {
+			return TransitionResult{}, lockErr
+		}
 		ov = &memoryOverlay{
 			store:     s,
 			instances: make(map[entityKey]Instance),
@@ -346,12 +381,11 @@ func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txH
 		for k, inst := range ov.instances {
 			s.instances[k] = inst
 		}
-		for _, tr := range ov.transitions {
-			s.nextSeq++
-			tr.seq = s.nextSeq
-			s.transitions = append(s.transitions, tr)
-		}
+		s.transitions = append(s.transitions, ov.transitions...)
 		s.mu.Unlock()
+		ov.closed = true
+		ov.instances = nil
+		ov.transitions = nil
 		ov.mu.Unlock()
 	}
 
@@ -430,11 +464,12 @@ func (s *MemoryStore) Audit(ctx context.Context, q AuditQuery) ([]TransitionReco
 		return a.ID < b.ID
 	})
 
-	if q.Offset > 0 {
-		if q.Offset >= len(filtered) {
+	offset := min(q.Offset, MaxAuditOffset)
+	if offset > 0 {
+		if offset >= len(filtered) {
 			return nil, nil
 		}
-		filtered = filtered[q.Offset:]
+		filtered = filtered[offset:]
 	}
 	limit := q.Limit
 	if limit <= 0 {

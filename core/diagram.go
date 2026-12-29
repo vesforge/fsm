@@ -187,6 +187,15 @@ var mermaidReserved = map[string]bool{
 	"classdef":  true,
 	"style":     true,
 	"click":     true,
+	"as":        true,
+	"fork":      true,
+	"join":      true,
+	"choice":    true,
+	"acctitle":  true,
+	"accdescr":  true,
+	"left":      true,
+	"right":     true,
+	"of":        true,
 }
 
 func isMermaidIdent(s string) bool {
@@ -243,6 +252,12 @@ func sanitizeMermaidID(s string) string {
 
 func escapeDiagramText(s string) string {
 	replacer := strings.NewReplacer(
+		"\x00", " ",
+		"\x0b", " ",
+		"\x0c", " ",
+		"\u0085", " ",
+		"\u2028", " ",
+		"\u2029", " ",
 		`\`, `\\`,
 		`"`, `\"`,
 		"\n", `\n`,
@@ -254,6 +269,13 @@ func escapeDiagramText(s string) string {
 
 func escapeMermaidAlias(s string) string {
 	replacer := strings.NewReplacer(
+		"&", "&amp;",
+		"\x00", " ",
+		"\x0b", " ",
+		"\x0c", " ",
+		"\u0085", " ",
+		"\u2028", " ",
+		"\u2029", " ",
 		`\`, `\\`,
 		`"`, `&quot;`,
 		"\n", `\n`,
@@ -271,6 +293,13 @@ func escapeMermaidAlias(s string) string {
 
 func escapeMermaidLabel(s string) string {
 	replacer := strings.NewReplacer(
+		"&", "&amp;",
+		"\x00", " ",
+		"\x0b", " ",
+		"\x0c", " ",
+		"\u0085", " ",
+		"\u2028", " ",
+		"\u2029", " ",
 		"\r\n", " ",
 		"\n", " ",
 		"\r", " ",

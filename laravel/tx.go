@@ -18,6 +18,8 @@ var (
 	ErrUnsupportedDialect = errors.New("fsm/laravel: unsupported database dialect")
 	// ErrDatabaseUnavailable is returned when ctx does not carry a usable Laravel Go database connection.
 	ErrDatabaseUnavailable = errors.New("fsm/laravel: database connection is unavailable in context")
+	// ErrSchemaUnsupported is returned when Config.Schema is set for a MySQL or MariaDB connection.
+	ErrSchemaUnsupported = errors.New("fsm/laravel: Config.Schema is only supported on postgres")
 )
 
 func resolveDB(ctx context.Context, connection string) *db.DB {
@@ -41,6 +43,21 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 	return conn, nil
 }
 
+func isTransactionHandle(ctx context.Context, conn *db.DB) (isTx bool) {
+	if conn == nil {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			isTx = false
+		}
+	}()
+	if conn.InTransaction() {
+		return true
+	}
+	return db.From(db.Outside(conn.Context(ctx))) != conn
+}
+
 // TxExtractor returns a core.TxExtractor that reads the active transaction from
 // go.laravel.com/db contexts. When ctx carries no active transaction on the
 // configured connection, it returns nil so the store falls back to its *sql.DB pool.
@@ -48,16 +65,6 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 // When connection is empty, TxExtractor binds to whichever active transaction is
 // carried by ctx. Callers mixing multiple database connections should use
 // StoreFromContext, which binds extraction to the resolved connection pool.
-func isTransactionHandle(ctx context.Context, conn *db.DB) bool {
-	if conn == nil {
-		return false
-	}
-	if conn.InTransaction() {
-		return true
-	}
-	return db.From(db.Outside(conn.Context(ctx))) != conn
-}
-
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
 		if core.IsManualTxContext(ctx) {
@@ -125,6 +132,9 @@ func storeAndConnFromContext(ctx context.Context, cfg Config) (core.Store, *db.D
 		return st.FSM(), baseConn, nil
 
 	case db.MySQL, db.MariaDB:
+		if cfg.Schema != "" {
+			return nil, nil, ErrSchemaUnsupported
+		}
 		opts := []mysql.Option{
 			mysql.WithTxExtractor(extractor),
 		}
@@ -171,6 +181,9 @@ func migrateFromContext(ctx context.Context, cfg Config) error {
 		return st.Migrate(ctx)
 
 	case db.MySQL, db.MariaDB:
+		if cfg.Schema != "" {
+			return ErrSchemaUnsupported
+		}
 		var opts []mysql.Option
 		if cfg.TablePrefix != "" {
 			opts = append(opts, mysql.WithTablePrefix(cfg.TablePrefix))

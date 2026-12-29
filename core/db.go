@@ -33,9 +33,21 @@ type TxExtractor func(ctx context.Context) DBTX
 type txContextKey struct{}
 
 type txContextValue struct {
-	tx     DBTX
-	owner  any
-	scoped bool
+	tx      DBTX
+	owner   any
+	scoped  bool
+	cleared bool
+}
+
+// IsTxCleared reports whether the most recent transaction binding on ctx is an
+// explicit WithTx(ctx, nil) or WithScopedTx(ctx, nil, ...) clear. Stores use it to
+// ignore store-owned transactions that were attached further up the context chain.
+func IsTxCleared(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	val, ok := ctx.Value(txContextKey{}).(txContextValue)
+	return ok && val.cleared
 }
 
 // IsNilDBTX reports whether tx is nil or holds a typed-nil value.
@@ -57,10 +69,14 @@ func isNilAny(v any) bool {
 }
 
 // WithTx attaches an active database transaction to ctx.
-// Passing nil or a typed-nil DBTX clears any transaction previously attached to ctx.
+// Passing nil or a typed-nil DBTX clears any transaction previously attached to ctx,
+// including store-owned transactions created by Store.Transition hooks.
 func WithTx(ctx context.Context, tx DBTX) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if IsNilDBTX(tx) {
-		return context.WithValue(ctx, txContextKey{}, nil)
+		return context.WithValue(ctx, txContextKey{}, txContextValue{cleared: true})
 	}
 	return context.WithValue(ctx, txContextKey{}, txContextValue{tx: tx})
 }
@@ -68,8 +84,11 @@ func WithTx(ctx context.Context, tx DBTX) context.Context {
 // WithScopedTx attaches a store-owned transaction scoped to owner so stores on
 // other database pools do not accidentally reuse it.
 func WithScopedTx(ctx context.Context, tx DBTX, owner any) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if IsNilDBTX(tx) {
-		return context.WithValue(ctx, txContextKey{}, nil)
+		return context.WithValue(ctx, txContextKey{}, txContextValue{cleared: true})
 	}
 	return context.WithValue(ctx, txContextKey{}, txContextValue{tx: tx, owner: owner, scoped: true})
 }

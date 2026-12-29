@@ -481,6 +481,12 @@ func TestTxExtractorAndStoreFromContext(t *testing.T) {
 		if err := migrateFromContext(appCtx, Config{Connection: "reporting", TablePrefix: "app"}); err != nil {
 			t.Fatalf("migrateFromContext mysql: %v", err)
 		}
+		if err := migrateFromContext(appCtx, Config{Connection: "reporting", Schema: "fsm"}); !errors.Is(err, ErrSchemaUnsupported) {
+			t.Fatalf("expected ErrSchemaUnsupported from migrateFromContext on mysql, got %v", err)
+		}
+		if _, err := StoreFromContext(appCtx, Config{Connection: "reporting", Schema: "fsm"}); !errors.Is(err, ErrSchemaUnsupported) {
+			t.Fatalf("expected ErrSchemaUnsupported from StoreFromContext on mysql, got %v", err)
+		}
 		if err := migrateFromContext(appCtx, Config{Connection: "sqlite"}); !errors.Is(err, ErrUnsupportedDialect) {
 			t.Fatalf("expected ErrUnsupportedDialect from migrateFromContext, got %v", err)
 		}

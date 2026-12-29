@@ -175,11 +175,14 @@ func TestMigrateRewritesSchemaAndPrefix(t *testing.T) {
 	if len(state.queries) < 3 {
 		t.Fatalf("expected schema + split migration queries, got %d", len(state.queries))
 	}
-	if !strings.Contains(state.queries[0].query, `CREATE SCHEMA IF NOT EXISTS "orders"`) {
+	if !strings.Contains(state.queries[1].query, `CREATE SCHEMA IF NOT EXISTS "orders"`) {
 		t.Fatalf("unexpected schema query: %s", state.queries[0].query)
 	}
 	var combined strings.Builder
-	for _, q := range state.queries[1:] {
+	if !strings.Contains(state.queries[0].query, "pg_advisory_lock") || !strings.Contains(state.queries[len(state.queries)-1].query, "pg_advisory_unlock") {
+		t.Fatalf("expected advisory lock/unlock around migration: %+v", state.queries)
+	}
+	for _, q := range state.queries[2 : len(state.queries)-1] {
 		combined.WriteString(q.query)
 		combined.WriteByte('\n')
 	}
@@ -191,6 +194,7 @@ func TestMigrateRewritesSchemaAndPrefix(t *testing.T) {
 		`"ord_idx_fsm_transitions_entity_created"`,
 		`"ord_idx_fsm_transitions_created"`,
 		`"ord_uq_fsm_transitions_entity_version"`,
+		`"ord_idx_fsm_transitions_entity_id"`,
 	} {
 		if !strings.Contains(mig, want) {
 			t.Fatalf("expected %q in rewritten migration, got:\n%s", want, mig)

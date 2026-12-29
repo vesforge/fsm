@@ -203,8 +203,8 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		if err := store.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate: %v", err)
 		}
-		if len(state.queries) != 2 {
-			t.Fatalf("expected 2 separate DDL statements, got %d", len(state.queries))
+		if len(state.queries) != 3 {
+			t.Fatalf("expected 3 separate DDL statements, got %d", len(state.queries))
 		}
 		if !strings.Contains(state.queries[0].query, "EXISTS `orders_fsm_instances` ") {
 			t.Fatalf("expected prefixed fsm_instances table, got: %s", state.queries[0].query)
@@ -214,6 +214,9 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		}
 		if !strings.Contains(state.queries[1].query, "`orders_idx_fsm_transitions_created`") {
 			t.Fatalf("expected prefixed created index, got: %s", state.queries[1].query)
+		}
+		if !strings.Contains(state.queries[2].query, "ON `orders_fsm_transitions` ") || !strings.Contains(state.queries[2].query, "`orders_idx_fsm_transitions_entity_id`") {
+			t.Fatalf("expected prefixed entity_id index, got: %s", state.queries[2].query)
 		}
 	})
 
@@ -228,8 +231,8 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		if err := store.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate: %v", err)
 		}
-		if len(state.queries) != 2 {
-			t.Fatalf("expected 2 separate DDL statements, got %d", len(state.queries))
+		if len(state.queries) != 3 {
+			t.Fatalf("expected 3 separate DDL statements, got %d", len(state.queries))
 		}
 		if !strings.Contains(state.queries[0].query, "EXISTS `fsm_instances` ") {
 			t.Fatalf("expected fsm_instances table, got: %s", state.queries[0].query)

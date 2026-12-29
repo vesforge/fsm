@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `migrations`, `store/postgres`, `store/mysql`: Added `0002_entity_id_index.sql` (`idx_fsm_transitions_entity_id`) for `EntityID`-only audit queries, shared `internal/sqlscan` SQL tokenizer/rewriter, and PostgreSQL `pg_advisory_lock` guarding concurrent `Migrate`.
+- `core`: Exported `ExternalTxDetector`, `ErrNonTransactionalDBTX`, `IsTxCleared`, and `MaxAuditOffset = 100000`.
+- `laravel`: Added `-offset` and `-after-version` flags to `fsm:audit`, `ErrSchemaUnsupported` for MySQL/MariaDB schema configs, and cell sanitization in audit table output.
 - `core`: Zero-dependency generic `Machine[S, E, C]`, `Builder` graph validator (reachability, final-state invariants, guard disambiguation, injective names), `Runner[S, E, C]` with optimistic locking (`WHERE version = ...`), immutable `fsm_transitions` audit log, `OnTransitionTx` / `AfterCommit` hooks with `WithAfterCommitScheduler`, `TransitionResult` / `TransitionHook` / `ErrAfterCommit` / `ErrAfterCommitInExternalTx`, `DefaultAuditLimit`, `MaxSQLIdentifierLength` / `MaxTablePrefixLength` / `ValidateTablePrefix`, deterministic `Mermaid()` / `DOT()` export, `DBTX`/`WithTx` context helpers, and thread-safe `MemoryStore`.
 - `migrations`: Embedded PostgreSQL and MySQL DDL (`PostgresFS`, `MySQLFS`) with `(entity_type, created_at, id)` and `(created_at, id)` transition audit indexes.
 - `store/postgres`: PostgreSQL `database/sql` store with quoted identifiers, comment/string/dollar-quote-aware statement splitting in `Migrate`, `UPDATE ... RETURNING` with `current_state` check, `WithSchema`, `WithTablePrefix`, `WithTxExtractor`, and `DefaultAuditLimit`.
@@ -17,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Repository hygiene and CI gates: `.gitattributes`, `.editorconfig`, `.golangci.yml`, `CONTRIBUTING.md`, `SECURITY.md`, `golangci-lint`, `govulncheck`, weekly `go.laravel.com@latest` compatibility workflow, Postgres/MySQL service containers in CI, and Dependabot configuration.
 
 ### Changed
+- `core`: Supported re-entrant `Runner.Fire` inside `OnTransitionTx`/`OnEnter`/`Action` with FIFO root `AfterCommit` hook flushing; returned the applied `FireResult` wrapped in `ErrAfterCommit` when an external scheduler fails; cleared store-owned transactions on `WithTx(ctx, nil)` / `WithScopedTx(ctx, nil, ...)`; hardened `MemoryStore` commit window, lock cancellation, and `nil` context safety; escaped `&` (`&amp;&amp;`), control characters, U+2028/U+2029, and additional reserved keywords in `Mermaid()`.
+- `store/postgres`, `store/mysql`: Joined savepoint rollback errors into returned errors and hardened duplicate-key detection.
 - `core`: Renamed stateless `Machine.Fire` return type from `TransitionResult[S, E]` to `StepResult[S, E]` so `core.TransitionResult` represents the `Store.Transition` outcome (`Instance`, `Record`, `Committed`).
 - `core`: `Runner.Init` now returns `(Stateful[S], error)` to match `Load` and `Fire`.
 - `core`: `WithTx` and `TxFromContext` now reject typed-nil `DBTX` interfaces; `ValidateSQLIdentifier` enforces max 63 bytes and `ValidateTablePrefix` enforces max 20 bytes; `generateMonotonicID` clamps negative timestamps and adds a mutex-guarded sub-millisecond counter.

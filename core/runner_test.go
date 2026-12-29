@@ -420,7 +420,7 @@ func TestAfterCommitSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("external tx scheduler error returns zero FireResult wrapped with ErrAfterCommit", func(t *testing.T) {
+	t.Run("external tx scheduler error returns applied FireResult wrapped with ErrAfterCommit", func(t *testing.T) {
 		store := core.NewMemoryStore()
 		schedErr := errors.New("scheduler unavailable")
 		r, err := core.NewRunner(store, m,
@@ -443,8 +443,8 @@ func TestAfterCommitSemantics(t *testing.T) {
 		if !errors.Is(err, core.ErrAfterCommit) || !errors.Is(err, schedErr) {
 			t.Fatalf("expected ErrAfterCommit wrapping schedErr, got %v", err)
 		}
-		if res.Instance.Version != 0 {
-			t.Fatalf("expected zero FireResult when scheduler fails in external tx, got %+v", res)
+		if res.Instance.Version != 2 {
+			t.Fatalf("expected applied FireResult preserved when scheduler fails in external tx, got %+v", res)
 		}
 	})
 
@@ -904,24 +904,27 @@ func TestMemoryStorePanicRollbackFromStateAndZeroValue(t *testing.T) {
 			t.Fatal("scoped tx with nil owner must not report IsManualTxContext")
 		}
 
-		// Re-entrant Fire with WithAfterCommit inside MemoryStore OnTransitionTx must fail preflight cleanly.
+		// Re-entrant Fire with WithAfterCommit inside MemoryStore OnTransitionTx queues hooks on the root.
 		m := newOrderMachine(t, nil)
 		var r *core.Runner[string, string, int]
 		var err error
+		var order []string
 		r, err = core.NewRunner(store, m,
 			core.WithOnTransitionTx[string, string, int](func(txCtx context.Context, rec core.TransitionRecord, _ int) error {
 				if rec.EntityID == "re-ac" && rec.ToState == "paid" {
 					if !store.InExternalTx(txCtx) {
 						return errors.New("expected InExternalTx true inside overlay")
 					}
-					_, reErr := r.Fire(txCtx, "order", "re-ac", "ship", 1)
-					if !errors.Is(reErr, core.ErrAfterCommitInExternalTx) {
-						return fmt.Errorf("expected ErrAfterCommitInExternalTx, got %v", reErr)
+					if _, reErr := r.Fire(txCtx, "order", "re-ac", "ship", 1); reErr != nil {
+						return fmt.Errorf("re-entrant Fire failed: %w", reErr)
 					}
 				}
 				return nil
 			}),
-			core.WithAfterCommit[string, string, int](func(context.Context, core.TransitionRecord, int) error { return nil }),
+			core.WithAfterCommit[string, string, int](func(_ context.Context, rec core.TransitionRecord, _ int) error {
+				order = append(order, rec.ToState)
+				return nil
+			}),
 		)
 		if err != nil {
 			t.Fatalf("NewRunner: %v", err)
@@ -931,8 +934,11 @@ func TestMemoryStorePanicRollbackFromStateAndZeroValue(t *testing.T) {
 			t.Fatalf("outer Fire failed: %v", err)
 		}
 		final, _ := r.Load(ctx, "order", "re-ac")
-		if final.State != "paid" || final.Version != 2 {
-			t.Fatalf("expected failed re-entrant Fire not to mutate overlay, got %+v", final)
+		if final.State != "shipped" || final.Version != 3 {
+			t.Fatalf("expected re-entrant Fire applied, got %+v", final)
+		}
+		if len(order) != 2 || order[0] != "paid" || order[1] != "shipped" {
+			t.Fatalf("expected after-commit hooks FIFO [paid shipped], got %v", order)
 		}
 	})
 }

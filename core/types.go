@@ -68,6 +68,8 @@ var (
 	ErrEmptyEntityID = errors.New("fsm: entity id is required")
 	// ErrAfterCommit is returned when one or more AfterCommit hooks fail after the transition has already committed.
 	ErrAfterCommit = errors.New("fsm: after-commit hook failed")
+	// ErrNonTransactionalDBTX is returned by SQL stores when the DBTX in ctx is a raw *sql.DB, which cannot provide atomic transitions.
+	ErrNonTransactionalDBTX = errors.New("fsm: active DBTX is a non-transactional *sql.DB; attach a *sql.Tx")
 	// ErrAfterCommitInExternalTx is returned when AfterCommit hooks are registered during an external transaction without a scheduler.
 	ErrAfterCommitInExternalTx = errors.New("fsm: after-commit hooks require a scheduler when participating in an external transaction")
 )
@@ -77,6 +79,10 @@ const DefaultAuditLimit = 100
 
 // MaxAuditLimit is the upper bound enforced on AuditQuery.Limit across all stores.
 const MaxAuditLimit = 1000
+
+// MaxAuditOffset is the upper bound enforced on AuditQuery.Offset across all stores.
+// Larger offsets are clamped; use AfterVersion keyset pagination for deep paging.
+const MaxAuditOffset = 100000
 
 // ValidationError aggregates one or more validation failures from Builder.Validate or Builder.Build.
 type ValidationError struct {
@@ -93,6 +99,9 @@ func (e *ValidationError) Error() string {
 		if err != nil {
 			msgs = append(msgs, err.Error())
 		}
+	}
+	if len(msgs) == 0 {
+		return "fsm: invalid machine definition"
 	}
 	return strings.Join(msgs, "; ")
 }

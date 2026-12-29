@@ -107,7 +107,7 @@ func (f *FSMStore) Load(ctx context.Context, entityType, entityID string) (core.
 
 // Transition atomically updates the instance state and version, inserts an immutable audit record,
 // and invokes txHook inside the active transaction.
-func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook core.TransitionHook) (core.TransitionResult, error) {
+func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, txHook core.TransitionHook) (_ core.TransitionResult, retErr error) {
 	activeTx := f.store.txOrNil(ctx)
 	var (
 		dbtx       core.DBTX
@@ -132,21 +132,26 @@ func (f *FSMStore) Transition(ctx context.Context, req core.TransitionRequest, t
 		} else {
 			hookCtx = core.WithScopedTx(ctx, activeTx, f.store.db)
 		}
-		if _, isRawDB := activeTx.(*sql.DB); !isRawDB {
-			spName = fmt.Sprintf("vesforge_fsm_sp_%d", savepointSeq.Add(1))
-			if _, err := dbtx.ExecContext(ctx, "SAVEPOINT "+spName); err != nil {
-				return core.TransitionResult{}, fmt.Errorf("postgres: create savepoint: %w", err)
-			}
-			defer func() {
-				if spReleased {
-					return
-				}
-				rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				_, _ = dbtx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+spName)
-				_, _ = dbtx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+spName)
-			}()
+		if _, isRawDB := activeTx.(*sql.DB); isRawDB {
+			return core.TransitionResult{}, core.ErrNonTransactionalDBTX
 		}
+		spName = fmt.Sprintf("vesforge_fsm_sp_%d", savepointSeq.Add(1))
+		if _, err := dbtx.ExecContext(ctx, "SAVEPOINT "+spName); err != nil {
+			return core.TransitionResult{}, fmt.Errorf("postgres: create savepoint: %w", err)
+		}
+		defer func() {
+			if spReleased {
+				return
+			}
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, err := dbtx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+spName); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("rollback to savepoint: %w", err))
+			}
+			if _, err := dbtx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+spName); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("release savepoint after rollback: %w", err))
+			}
+		}()
 	}
 
 	nowUTC := req.Now.UTC()
@@ -355,7 +360,7 @@ func (f *FSMStore) Audit(ctx context.Context, q core.AuditQuery) ([]core.Transit
 
 	if q.Offset > 0 {
 		b.WriteString(" OFFSET ")
-		b.WriteString(nextArg(q.Offset))
+		b.WriteString(nextArg(min(q.Offset, core.MaxAuditOffset)))
 	}
 
 	rows, err := f.store.txOrDB(ctx).QueryContext(ctx, b.String(), args...)

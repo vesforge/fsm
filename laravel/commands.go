@@ -109,6 +109,8 @@ type auditCommand struct {
 	entityType    string
 	entityID      string
 	limit         int
+	offset        int
+	afterVersion  int64
 	desc          bool
 	storeOverride core.Store
 }
@@ -123,6 +125,8 @@ func (cmd *auditCommand) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&cmd.entityType, "type", "", "Filter transitions by entity type")
 	flags.StringVar(&cmd.entityID, "id", "", "Filter transitions by entity ID")
 	flags.IntVar(&cmd.limit, "limit", defaultAuditLimit, "Maximum number of transition records to return")
+	flags.IntVar(&cmd.offset, "offset", 0, "Number of transition records to skip (clamped to core.MaxAuditOffset)")
+	flags.Int64Var(&cmd.afterVersion, "after-version", 0, "Only return transitions with version greater than this value")
 	flags.BoolVar(&cmd.desc, "desc", false, "Order transitions newest-first")
 }
 
@@ -143,11 +147,21 @@ func (cmd *auditCommand) Run(ctx context.Context, c *console.Console) error {
 		limit = core.MaxAuditLimit
 	}
 
+	offset := cmd.offset
+	if offset < 0 {
+		return fmt.Errorf("fsm/laravel: -offset must be >= 0, got %d", offset)
+	}
+	if cmd.afterVersion < 0 {
+		return fmt.Errorf("fsm/laravel: -after-version must be >= 0, got %d", cmd.afterVersion)
+	}
+
 	records, err := store.Audit(ctx, core.AuditQuery{
-		EntityType: strings.TrimSpace(cmd.entityType),
-		EntityID:   strings.TrimSpace(cmd.entityID),
-		Limit:      limit,
-		Descending: cmd.desc,
+		EntityType:   strings.TrimSpace(cmd.entityType),
+		EntityID:     strings.TrimSpace(cmd.entityID),
+		Limit:        limit,
+		Offset:       offset,
+		AfterVersion: cmd.afterVersion,
+		Descending:   cmd.desc,
 	})
 	if err != nil {
 		return err
@@ -162,16 +176,28 @@ func (cmd *auditCommand) Run(ctx context.Context, c *console.Console) error {
 	for _, rec := range records {
 		rows = append(rows, []string{
 			strconv.FormatInt(rec.Version, 10),
-			rec.EntityType + ":" + rec.EntityID,
-			rec.FromState,
-			rec.Event,
-			rec.ToState,
-			rec.Actor,
-			rec.Reason,
+			sanitizeCell(rec.EntityType + ":" + rec.EntityID),
+			sanitizeCell(rec.FromState),
+			sanitizeCell(rec.Event),
+			sanitizeCell(rec.ToState),
+			sanitizeCell(rec.Actor),
+			sanitizeCell(rec.Reason),
 			rec.CreatedAt.UTC().Format(time.RFC3339),
 		})
 	}
 
 	c.Table([]string{"Version", "Entity", "From", "Event", "To", "Actor", "Reason", "Created At"}, rows)
 	return nil
+}
+
+// sanitizeCell replaces control characters, ANSI escape sequences' bytes and
+// Unicode line separators with spaces so audit data cannot forge terminal output.
+func sanitizeCell(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == 0x7f, r < 0x20, r >= 0x80 && r <= 0x9f, r == 0x2028, r == 0x2029:
+			return ' '
+		}
+		return r
+	}, s)
 }

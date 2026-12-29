@@ -36,7 +36,7 @@ func TestDiagramMermaidAndDOT(t *testing.T) {
 		"    [*] --> pending",
 		"    state \"in progress\" as in_progress_2",
 		"    state \"in-progress\" as in_progress_3",
-		"    in_progress --> in_progress_3 : pause [is_valid && guard]",
+		"    in_progress --> in_progress_3 : pause [is_valid &amp;&amp; guard]",
 		"    in_progress_3 --> in_progress_2 : resume",
 		"    in_progress_2 --> completed : finish",
 		"    completed --> [*]",

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/vesforge/fsm/core"
+	"github.com/vesforge/fsm/internal/sqlscan"
 	"github.com/vesforge/fsm/migrations"
 )
 
@@ -95,7 +96,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		sqlText := s.rewriteSQL(string(raw))
 		for _, stmt := range splitStatements(sqlText) {
-			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			if _, err := s.db.ExecContext(ctx, stmt); err != nil && !isDuplicateIndexNameError(stmt, err) {
 				return fmt.Errorf("mysql: apply migration %s: %w", entry.Name(), err)
 			}
 		}
@@ -127,7 +128,7 @@ func (s *Store) txOrNil(ctx context.Context) core.DBTX {
 			return tx
 		}
 	}
-	if ctx != nil {
+	if ctx != nil && !core.IsTxCleared(ctx) {
 		if val, ok := ctx.Value(ownedTxContextKey{}).(ownedTxContextValue); ok && val.store == s && !core.IsNilDBTX(val.tx) {
 			return val.tx
 		}
@@ -156,139 +157,29 @@ func (s *Store) tableName(base string) string {
 func (s *Store) rewriteSQL(sqlText string) string {
 	prefix := s.normalizedPrefix()
 	replacer := strings.NewReplacer(
+		"ON fsm_instances ", "ON "+s.tableName("fsm_instances")+" ",
+		"ON fsm_transitions ", "ON "+s.tableName("fsm_transitions")+" ",
 		"EXISTS fsm_instances ", "EXISTS "+s.tableName("fsm_instances")+" ",
 		"EXISTS fsm_transitions ", "EXISTS "+s.tableName("fsm_transitions")+" ",
 		"idx_fsm_instances_state", quoteIdent(prefix+"idx_fsm_instances_state"),
 		"idx_fsm_transitions_entity_created", quoteIdent(prefix+"idx_fsm_transitions_entity_created"),
+		"idx_fsm_transitions_entity_id", quoteIdent(prefix+"idx_fsm_transitions_entity_id"),
 		"idx_fsm_transitions_created", quoteIdent(prefix+"idx_fsm_transitions_created"),
 		"uq_fsm_transitions_entity_version", quoteIdent(prefix+"uq_fsm_transitions_entity_version"),
 	)
-	return replacer.Replace(sqlText)
+	return sqlscan.Rewrite(sqlText, sqlscan.MySQL, replacer.Replace)
 }
 
 func splitStatements(sqlText string) []string {
-	var (
-		stmts   []string
-		buf     strings.Builder
-		hasCode bool
-	)
-	flush := func() {
-		if hasCode {
-			if s := strings.TrimSpace(buf.String()); s != "" {
-				stmts = append(stmts, s)
-			}
-		}
-		buf.Reset()
-		hasCode = false
-	}
+	return sqlscan.Split(sqlText, sqlscan.MySQL)
+}
 
-	n := len(sqlText)
-	for i := 0; i < n; {
-		ch := sqlText[i]
-		// Line comment: -- ... \n or # ... \n
-		if (ch == '-' && i+1 < n && sqlText[i+1] == '-') || ch == '#' {
-			start := i
-			if ch == '-' {
-				i += 2
-			} else {
-				i++
-			}
-			for i < n && sqlText[i] != '\n' {
-				i++
-			}
-			buf.WriteString(sqlText[start:i])
-			continue
-		}
-		// Block comment: /* ... */
-		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
-			start := i
-			i += 2
-			for i < n {
-				if sqlText[i] == '*' && i+1 < n && sqlText[i+1] == '/' {
-					i += 2
-					break
-				}
-				i++
-			}
-			buf.WriteString(sqlText[start:i])
-			continue
-		}
-		// Single-quoted string literal (handles '' and backslash escapes)
-		if ch == '\'' {
-			hasCode = true
-			start := i
-			i++
-			for i < n {
-				if sqlText[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if sqlText[i] == '\'' {
-					i++
-					if i < n && sqlText[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			buf.WriteString(sqlText[start:i])
-			continue
-		}
-		// Double-quoted string literal / identifier (handles "" and backslash escapes)
-		if ch == '"' {
-			hasCode = true
-			start := i
-			i++
-			for i < n {
-				if sqlText[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if sqlText[i] == '"' {
-					i++
-					if i < n && sqlText[i] == '"' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			buf.WriteString(sqlText[start:i])
-			continue
-		}
-		// Backtick-quoted identifier (handles `` escapes)
-		if ch == '`' {
-			hasCode = true
-			start := i
-			i++
-			for i < n {
-				if sqlText[i] == '`' {
-					i++
-					if i < n && sqlText[i] == '`' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			buf.WriteString(sqlText[start:i])
-			continue
-		}
-		if ch == ';' {
-			flush()
-			i++
-			continue
-		}
-		if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
-			hasCode = true
-		}
-		buf.WriteByte(ch)
-		i++
+// isDuplicateIndexNameError reports whether a CREATE INDEX statement failed because the index already exists (Error 1061).
+// MySQL has no CREATE INDEX IF NOT EXISTS, so re-running Migrate tolerates this error.
+func isDuplicateIndexNameError(stmt string, err error) bool {
+	if err == nil || !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "CREATE INDEX") {
+		return false
 	}
-	flush()
-	return stmts
+	msg := err.Error()
+	return strings.Contains(msg, "Error 1061") || strings.Contains(msg, "Duplicate key name")
 }

@@ -37,6 +37,9 @@ func WithOnTransitionTx[S comparable, E comparable, C any](fn func(ctx context.C
 // are joined with ErrAfterCommit while still returning the committed FireResult.
 // When participating in an external transaction (Committed == false), hooks are deferred
 // via WithAfterCommitScheduler; if no scheduler is configured, Fire returns ErrAfterCommitInExternalTx.
+// Re-entrant Fire calls made from OnTransitionTx hooks or effects share the root Fire's queue:
+// their hooks run FIFO after the root transition commits (or are scheduled together when the
+// root participates in an external transaction) and are discarded if the root rolls back.
 func WithAfterCommit[S comparable, E comparable, C any](fn func(ctx context.Context, rec TransitionRecord, data C) error) RunnerOption[S, E, C] {
 	return func(r *Runner[S, E, C]) {
 		if fn != nil {
@@ -63,8 +66,89 @@ func WithAfterCommitValidator[S comparable, E comparable, C any](fn func(ctx con
 	}
 }
 
-type externalTxDetector interface {
+// ExternalTxDetector is implemented by stores that can report whether ctx already
+// carries an external transaction the store would participate in.
+// Runner.Fire uses it to decide between running AfterCommit hooks immediately and
+// deferring them through the configured scheduler.
+type ExternalTxDetector interface {
 	InExternalTx(ctx context.Context) bool
+}
+
+type afterCommitQueueKey struct{}
+
+type afterCommitItem struct {
+	run       func(ctx context.Context) error
+	scheduler func(ctx context.Context, run func(context.Context) error) error
+}
+
+// afterCommitQueue collects AfterCommit work from a root Fire and every re-entrant
+// Fire executed inside its transaction so it can be flushed FIFO once the root commits.
+type afterCommitQueue struct {
+	mu        sync.Mutex
+	items     []afterCommitItem
+	closed    bool
+	external  bool
+	scheduler func(ctx context.Context, run func(context.Context) error) error
+}
+
+func queueFromContext(ctx context.Context) *afterCommitQueue {
+	if ctx == nil {
+		return nil
+	}
+	q, _ := ctx.Value(afterCommitQueueKey{}).(*afterCommitQueue)
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return nil
+	}
+	return q
+}
+
+func (q *afterCommitQueue) mark() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items)
+}
+
+func (q *afterCommitQueue) truncate(n int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n < len(q.items) {
+		clear(q.items[n:])
+		q.items = q.items[:n]
+	}
+}
+
+func (q *afterCommitQueue) push(it afterCommitItem) {
+	q.mu.Lock()
+	q.items = append(q.items, it)
+	q.mu.Unlock()
+}
+
+// close marks the queue finished and returns its items.
+func (q *afterCommitQueue) close() []afterCommitItem {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	items := q.items
+	q.items = nil
+	return items
+}
+
+func runAfterCommitItems(ctx context.Context, items []afterCommitItem) error {
+	var errs []error
+	for _, it := range items {
+		if err := it.run(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%w: %w", ErrAfterCommit, errors.Join(errs...))
+	}
+	return nil
 }
 
 type initOptions struct {
@@ -312,21 +396,24 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		}
 	}
 
-	if len(r.afterCommit) > 0 {
+	q := queueFromContext(ctx)
+	isRoot := q == nil
+	if isRoot {
 		inTx := false
-		if det, ok := r.store.(externalTxDetector); ok {
+		if det, ok := r.store.(ExternalTxDetector); ok {
 			inTx = det.InExternalTx(ctx)
 		} else {
 			_, inTx = TxFromContext(ctx)
 		}
-		if inTx {
-			if r.afterCommitScheduler == nil {
-				return FireResult[S, E]{}, ErrAfterCommitInExternalTx
-			}
-			if r.afterCommitValidator != nil {
-				if vErr := r.afterCommitValidator(ctx); vErr != nil {
-					return FireResult[S, E]{}, vErr
-				}
+		q = &afterCommitQueue{external: inTx, scheduler: r.afterCommitScheduler}
+	}
+	if len(r.afterCommit) > 0 && q.external {
+		if r.afterCommitScheduler == nil && q.scheduler == nil {
+			return FireResult[S, E]{}, ErrAfterCommitInExternalTx
+		}
+		if r.afterCommitValidator != nil {
+			if vErr := r.afterCommitValidator(ctx); vErr != nil {
+				return FireResult[S, E]{}, vErr
 			}
 		}
 	}
@@ -376,7 +463,27 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		Now:                    now,
 	}
 
+	hooks := append([]func(ctx context.Context, rec TransitionRecord, data C) error(nil), r.afterCommit...)
 	txHook := func(txCtx context.Context, rec TransitionRecord) error {
+		txCtx = context.WithValue(txCtx, afterCommitQueueKey{}, q)
+		if len(hooks) > 0 {
+			hookRec := rec
+			hookRec.Metadata = cloneMetadata(rec.Metadata)
+			q.push(afterCommitItem{
+				scheduler: r.afterCommitScheduler,
+				run: func(postCtx context.Context) error {
+					var hookErrs []error
+					for _, hook := range hooks {
+						recCopy := hookRec
+						recCopy.Metadata = cloneMetadata(hookRec.Metadata)
+						if hErr := hook(postCtx, recCopy, data); hErr != nil {
+							hookErrs = append(hookErrs, hErr)
+						}
+					}
+					return errors.Join(hookErrs...)
+				},
+			})
+		}
 		if err := plan.RunEffects(txCtx); err != nil {
 			return err
 		}
@@ -390,8 +497,13 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		return nil
 	}
 
+	queueMark := q.mark()
 	trRes, err := r.store.Transition(ctx, req, txHook)
 	if err != nil {
+		q.truncate(queueMark)
+		if isRoot {
+			q.close()
+		}
 		return FireResult[S, E]{}, err
 	}
 
@@ -414,41 +526,48 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, entityType, entityID string,
 		Changed:    plan.Changed,
 	}
 
-	if len(r.afterCommit) > 0 {
-		hooks := append([]func(ctx context.Context, rec TransitionRecord, data C) error(nil), r.afterCommit...)
-		runHooks := func(postCtx context.Context) error {
-			var hookErrs []error
-			for _, hook := range hooks {
-				recCopy := trRes.Record
-				recCopy.Metadata = cloneMetadata(trRes.Record.Metadata)
-				if hErr := hook(postCtx, recCopy, data); hErr != nil {
-					hookErrs = append(hookErrs, hErr)
-				}
-			}
-			if len(hookErrs) > 0 {
-				return fmt.Errorf("%w: %w", ErrAfterCommit, errors.Join(hookErrs...))
-			}
-			return nil
-		}
+	if !isRoot {
+		// Re-entrant Fire: hooks stay queued on the root's queue and run after the root commits.
+		return fireResult, nil
+	}
 
-		if trRes.Committed {
-			if hErr := runHooks(ctx); hErr != nil {
-				return fireResult, hErr
-			}
-		} else {
-			if r.afterCommitScheduler == nil {
-				return FireResult[S, E]{}, ErrAfterCommitInExternalTx
-			}
-			if sErr := r.afterCommitScheduler(ctx, runHooks); sErr != nil {
-				if errors.Is(sErr, ErrAfterCommit) {
-					return fireResult, sErr
-				}
-				if errors.Is(sErr, ErrAfterCommitInExternalTx) {
-					return FireResult[S, E]{}, sErr
-				}
-				return FireResult[S, E]{}, fmt.Errorf("%w: %w", ErrAfterCommit, sErr)
+	items := q.close()
+	if len(items) == 0 {
+		return fireResult, nil
+	}
+
+	if trRes.Committed {
+		if hErr := runAfterCommitItems(ctx, items); hErr != nil {
+			return fireResult, hErr
+		}
+		return fireResult, nil
+	}
+
+	scheduler := r.afterCommitScheduler
+	if scheduler == nil {
+		for _, it := range items {
+			if it.scheduler != nil {
+				scheduler = it.scheduler
+				break
 			}
 		}
+	}
+	if scheduler == nil {
+		return FireResult[S, E]{}, ErrAfterCommitInExternalTx
+	}
+	flush := func(postCtx context.Context) error {
+		return runAfterCommitItems(postCtx, items)
+	}
+	if sErr := scheduler(ctx, flush); sErr != nil {
+		// The transition itself is already applied inside the caller's transaction,
+		// so the result is returned together with the scheduling failure.
+		if errors.Is(sErr, ErrAfterCommit) {
+			return fireResult, sErr
+		}
+		if errors.Is(sErr, ErrAfterCommitInExternalTx) {
+			return FireResult[S, E]{}, sErr
+		}
+		return fireResult, fmt.Errorf("%w: %w", ErrAfterCommit, sErr)
 	}
 
 	return fireResult, nil
