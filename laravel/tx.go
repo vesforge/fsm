@@ -69,6 +69,11 @@ func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
 		if core.IsManualTxContext(ctx) {
 			if tx, ok := core.TxFromContext(ctx); ok {
+				if laravelDB, isLaravelDB := tx.(*db.DB); isLaravelDB && !isTransactionHandle(ctx, laravelDB) {
+					if pool := laravelDB.Pool(); pool != nil {
+						return pool
+					}
+				}
 				return tx
 			}
 		}
@@ -96,6 +101,12 @@ func storeAndConnFromContext(ctx context.Context, cfg Config) (core.Store, *db.D
 	extractor := func(callCtx context.Context) core.DBTX {
 		if core.IsManualTxContext(callCtx) {
 			if tx, ok := core.TxFromContext(callCtx); ok {
+				if laravelDB, isLaravelDB := tx.(*db.DB); isLaravelDB && !isTransactionHandle(callCtx, laravelDB) {
+					if pool := laravelDB.Pool(); pool != nil {
+						return pool
+					}
+					return baseConn.Pool()
+				}
 				return tx
 			}
 		}
@@ -161,6 +172,14 @@ func StoreFromContext(ctx context.Context, cfg Config) (core.Store, error) {
 }
 
 func migrateFromContext(ctx context.Context, cfg Config) error {
+	return runMigrationFromContext(ctx, cfg, "")
+}
+
+func migrateFileFromContext(ctx context.Context, cfg Config, file string) error {
+	return runMigrationFromContext(ctx, cfg, file)
+}
+
+func runMigrationFromContext(ctx context.Context, cfg Config, file string) error {
 	conn, err := safeResolveDB(ctx, cfg.Connection)
 	if err != nil {
 		return err
@@ -178,6 +197,9 @@ func migrateFromContext(ctx context.Context, cfg Config) error {
 		if err != nil {
 			return err
 		}
+		if file != "" {
+			return st.MigrateFile(ctx, file)
+		}
 		return st.Migrate(ctx)
 
 	case db.MySQL, db.MariaDB:
@@ -191,6 +213,9 @@ func migrateFromContext(ctx context.Context, cfg Config) error {
 		st, err := mysql.New(conn.Pool(), opts...)
 		if err != nil {
 			return err
+		}
+		if file != "" {
+			return st.MigrateFile(ctx, file)
 		}
 		return st.Migrate(ctx)
 

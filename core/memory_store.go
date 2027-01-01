@@ -86,7 +86,7 @@ type memoryOverlay struct {
 }
 
 func (s *MemoryStore) overlayFromContext(ctx context.Context) *memoryOverlay {
-	if ctx == nil {
+	if ctx == nil || IsTxCleared(ctx) {
 		return nil
 	}
 	ov, ok := ctx.Value(memoryOverlayKey{}).(*memoryOverlay)
@@ -267,92 +267,106 @@ func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txH
 		}
 	}
 
-	var ov *memoryOverlay
-	if isRoot {
-		unlock, lockErr := s.lockEntity(ctx, key)
-		if lockErr != nil {
-			return TransitionResult{}, lockErr
-		}
-		ov = &memoryOverlay{
-			store:     s,
-			instances: make(map[entityKey]Instance),
-			heldKeys:  map[entityKey]bool{key: true},
-			unlocks:   []func(){unlock},
-		}
-		defer func() {
-			ov.mu.Lock()
-			ov.closed = true
-			unlocks := ov.unlocks
-			ov.unlocks = nil
-			ov.heldKeys = nil
-			ov.mu.Unlock()
-			for i := len(unlocks) - 1; i >= 0; i-- {
-				unlocks[i]()
+	var (
+		ov            *memoryOverlay
+		updated       Instance
+		rec           TransitionRecord
+		prevInstances map[entityKey]Instance
+		prevTrLen     int
+	)
+	for {
+		if isRoot {
+			unlock, lockErr := s.lockEntity(ctx, key)
+			if lockErr != nil {
+				return TransitionResult{}, lockErr
 			}
-		}()
-	} else {
-		ov = parentOv
-	}
+			ov = &memoryOverlay{
+				store:     s,
+				instances: make(map[entityKey]Instance),
+				heldKeys:  map[entityKey]bool{key: true},
+				unlocks:   []func(){unlock},
+			}
+			defer func() {
+				ov.mu.Lock()
+				ov.closed = true
+				unlocks := ov.unlocks
+				ov.unlocks = nil
+				ov.heldKeys = nil
+				ov.mu.Unlock()
+				for i := len(unlocks) - 1; i >= 0; i-- {
+					unlocks[i]()
+				}
+			}()
+		} else {
+			ov = parentOv
+		}
 
-	var cur Instance
-	var ok bool
-	ov.mu.Lock()
-	if staged, found := ov.instances[key]; found {
-		cur, ok = staged, true
-	} else {
-		s.mu.Lock()
-		cur, ok = s.instances[key]
-		s.mu.Unlock()
-	}
-	ov.mu.Unlock()
-	if !ok {
-		return TransitionResult{}, fmt.Errorf("%w: %s/%s", ErrEntityNotFound, req.EntityType, req.EntityID)
-	}
-	if cur.Version != req.ExpectedVersion || cur.CurrentState != req.FromState {
-		return TransitionResult{}, fmt.Errorf("%w: expected %s@%d, got %s@%d", ErrVersionConflict, req.FromState, req.ExpectedVersion, cur.CurrentState, cur.Version)
-	}
+		ov.mu.Lock()
+		if !isRoot && ov.closed {
+			ov.mu.Unlock()
+			isRoot = true
+			parentOv = nil
+			continue
+		}
 
-	nowUTC := req.Now.UTC()
-	nextVersion := req.ExpectedVersion + 1
+		var cur Instance
+		var ok bool
+		if staged, found := ov.instances[key]; found {
+			cur, ok = staged, true
+		} else {
+			s.mu.Lock()
+			cur, ok = s.instances[key]
+			s.mu.Unlock()
+		}
+		if !ok {
+			ov.mu.Unlock()
+			return TransitionResult{}, fmt.Errorf("%w: %s/%s", ErrEntityNotFound, req.EntityType, req.EntityID)
+		}
+		if cur.Version != req.ExpectedVersion || cur.CurrentState != req.FromState {
+			ov.mu.Unlock()
+			return TransitionResult{}, fmt.Errorf("%w: expected %s@%d, got %s@%d", ErrVersionConflict, req.FromState, req.ExpectedVersion, cur.CurrentState, cur.Version)
+		}
 
-	nextMetadata := cloneMetadata(cur.Metadata)
-	if req.UpdateInstanceMetadata {
-		nextMetadata = cloneMetadata(req.InstanceMetadata)
-	}
+		nowUTC := req.Now.UTC()
+		nextVersion := req.ExpectedVersion + 1
 
-	updated := Instance{
-		EntityType:   cur.EntityType,
-		EntityID:     cur.EntityID,
-		CurrentState: req.ToState,
-		Version:      nextVersion,
-		Metadata:     nextMetadata,
-		CreatedAt:    cur.CreatedAt,
-		UpdatedAt:    nowUTC,
-	}
-	rec := TransitionRecord{
-		ID:         req.TransitionID,
-		EntityType: req.EntityType,
-		EntityID:   req.EntityID,
-		FromState:  req.FromState,
-		Event:      req.Event,
-		ToState:    req.ToState,
-		Version:    nextVersion,
-		Actor:      req.Actor,
-		Reason:     req.Reason,
-		Metadata:   cloneMetadata(req.TransitionMetadata),
-		CreatedAt:  nowUTC,
-	}
+		nextMetadata := cloneMetadata(cur.Metadata)
+		if req.UpdateInstanceMetadata {
+			nextMetadata = cloneMetadata(req.InstanceMetadata)
+		}
 
-	ov.mu.Lock()
-	var prevInstances map[entityKey]Instance
-	var prevTrLen int
-	if txHook != nil {
-		prevInstances = maps.Clone(ov.instances)
-		prevTrLen = len(ov.transitions)
+		updated = Instance{
+			EntityType:   cur.EntityType,
+			EntityID:     cur.EntityID,
+			CurrentState: req.ToState,
+			Version:      nextVersion,
+			Metadata:     nextMetadata,
+			CreatedAt:    cur.CreatedAt,
+			UpdatedAt:    nowUTC,
+		}
+		rec = TransitionRecord{
+			ID:         req.TransitionID,
+			EntityType: req.EntityType,
+			EntityID:   req.EntityID,
+			FromState:  req.FromState,
+			Event:      req.Event,
+			ToState:    req.ToState,
+			Version:    nextVersion,
+			Actor:      req.Actor,
+			Reason:     req.Reason,
+			Metadata:   cloneMetadata(req.TransitionMetadata),
+			CreatedAt:  nowUTC,
+		}
+
+		if txHook != nil {
+			prevInstances = maps.Clone(ov.instances)
+			prevTrLen = len(ov.transitions)
+		}
+		ov.instances[key] = updated
+		ov.transitions = append(ov.transitions, memoryTransition{rec: rec})
+		ov.mu.Unlock()
+		break
 	}
-	ov.instances[key] = updated
-	ov.transitions = append(ov.transitions, memoryTransition{rec: rec})
-	ov.mu.Unlock()
 
 	if txHook != nil {
 		hookCtx := context.WithValue(ctx, memoryOverlayKey{}, ov)
@@ -364,9 +378,13 @@ func (s *MemoryStore) Transition(ctx context.Context, req TransitionRequest, txH
 				return
 			}
 			ov.mu.Lock()
-			ov.instances = prevInstances
-			clear(ov.transitions[prevTrLen:])
-			ov.transitions = ov.transitions[:prevTrLen]
+			if !ov.closed {
+				ov.instances = prevInstances
+				if prevTrLen <= len(ov.transitions) {
+					clear(ov.transitions[prevTrLen:])
+					ov.transitions = ov.transitions[:prevTrLen]
+				}
+			}
 			ov.mu.Unlock()
 		}()
 		if err := txHook(hookCtx, hookRec); err != nil {

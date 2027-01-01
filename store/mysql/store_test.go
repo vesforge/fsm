@@ -88,6 +88,9 @@ func (c *mockConn) QueryContext(_ context.Context, query string, args []driver.N
 	if fn != nil {
 		return fn(query, args, c.inTx)
 	}
+	if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "RELEASE_LOCK") {
+		return &mockRows{cols: []string{"ok"}, data: [][]driver.Value{{int64(1)}}}, nil
+	}
 	return &mockRows{}, nil
 }
 
@@ -203,20 +206,23 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		if err := store.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate: %v", err)
 		}
-		if len(state.queries) != 3 {
-			t.Fatalf("expected 3 separate DDL statements, got %d", len(state.queries))
+		if len(state.queries) != 5 {
+			t.Fatalf("expected GET_LOCK + 3 DDL + RELEASE_LOCK queries, got %d: %+v", len(state.queries), state.queries)
 		}
-		if !strings.Contains(state.queries[0].query, "EXISTS `orders_fsm_instances` ") {
-			t.Fatalf("expected prefixed fsm_instances table, got: %s", state.queries[0].query)
+		if !strings.Contains(state.queries[0].query, "GET_LOCK") || !strings.Contains(state.queries[4].query, "RELEASE_LOCK") {
+			t.Fatalf("expected GET_LOCK/RELEASE_LOCK around migration: %+v", state.queries)
 		}
-		if !strings.Contains(state.queries[1].query, "EXISTS `orders_fsm_transitions` ") {
-			t.Fatalf("expected prefixed fsm_transitions table, got: %s", state.queries[1].query)
+		if !strings.Contains(state.queries[1].query, "EXISTS `orders_fsm_instances` ") {
+			t.Fatalf("expected prefixed fsm_instances table, got: %s", state.queries[1].query)
 		}
-		if !strings.Contains(state.queries[1].query, "`orders_idx_fsm_transitions_created`") {
-			t.Fatalf("expected prefixed created index, got: %s", state.queries[1].query)
+		if !strings.Contains(state.queries[2].query, "EXISTS `orders_fsm_transitions` ") {
+			t.Fatalf("expected prefixed fsm_transitions table, got: %s", state.queries[2].query)
 		}
-		if !strings.Contains(state.queries[2].query, "ON `orders_fsm_transitions` ") || !strings.Contains(state.queries[2].query, "`orders_idx_fsm_transitions_entity_id`") {
-			t.Fatalf("expected prefixed entity_id index, got: %s", state.queries[2].query)
+		if !strings.Contains(state.queries[2].query, "`orders_idx_fsm_transitions_created`") {
+			t.Fatalf("expected prefixed created index, got: %s", state.queries[2].query)
+		}
+		if !strings.Contains(state.queries[3].query, "ON `orders_fsm_transitions` ") || !strings.Contains(state.queries[3].query, "`orders_idx_fsm_transitions_entity_id`") {
+			t.Fatalf("expected prefixed entity_id index, got: %s", state.queries[3].query)
 		}
 	})
 
@@ -231,14 +237,14 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		if err := store.Migrate(context.Background()); err != nil {
 			t.Fatalf("Migrate: %v", err)
 		}
-		if len(state.queries) != 3 {
-			t.Fatalf("expected 3 separate DDL statements, got %d", len(state.queries))
+		if len(state.queries) != 5 {
+			t.Fatalf("expected GET_LOCK + 3 DDL + RELEASE_LOCK queries, got %d", len(state.queries))
 		}
-		if !strings.Contains(state.queries[0].query, "EXISTS `fsm_instances` ") {
-			t.Fatalf("expected fsm_instances table, got: %s", state.queries[0].query)
+		if !strings.Contains(state.queries[1].query, "EXISTS `fsm_instances` ") {
+			t.Fatalf("expected fsm_instances table, got: %s", state.queries[1].query)
 		}
-		if !strings.Contains(state.queries[1].query, "EXISTS `fsm_transitions` ") {
-			t.Fatalf("expected fsm_transitions table, got: %s", state.queries[1].query)
+		if !strings.Contains(state.queries[2].query, "EXISTS `fsm_transitions` ") {
+			t.Fatalf("expected fsm_transitions table, got: %s", state.queries[2].query)
 		}
 	})
 

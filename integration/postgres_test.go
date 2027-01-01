@@ -35,6 +35,10 @@ func TestPostgresIntegration(t *testing.T) {
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
+	// Re-running Migrate must be idempotent.
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
 
 	reset := func(t *testing.T) {
 		t.Helper()

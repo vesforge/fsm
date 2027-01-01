@@ -32,6 +32,11 @@ func (f *FSMStore) InExternalTx(ctx context.Context) bool {
 	return f.store.txOrNil(ctx) != nil
 }
 
+// ActiveTx returns the active transaction bound to ctx for this store, or nil.
+func (f *FSMStore) ActiveTx(ctx context.Context) core.DBTX {
+	return f.store.txOrNil(ctx)
+}
+
 // Create inserts a new entity instance, returning core.ErrEntityAlreadyExists on conflict.
 func (f *FSMStore) Create(ctx context.Context, inst core.Instance) error {
 	metaJSON, err := marshalMetadata(inst.Metadata)

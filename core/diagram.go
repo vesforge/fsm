@@ -250,32 +250,33 @@ func sanitizeMermaidID(s string) string {
 	return out
 }
 
+func stripDiagramControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n', r == '\r', r == '\t':
+			return r
+		case r < 0x20, r == 0x7f, r >= 0x80 && r <= 0x9f, r == 0x2028, r == 0x2029:
+			return ' '
+		default:
+			return r
+		}
+	}, s)
+}
+
 func escapeDiagramText(s string) string {
 	replacer := strings.NewReplacer(
-		"\x00", " ",
-		"\x0b", " ",
-		"\x0c", " ",
-		"\u0085", " ",
-		"\u2028", " ",
-		"\u2029", " ",
 		`\`, `\\`,
 		`"`, `\"`,
 		"\n", `\n`,
 		"\r", `\r`,
 		"\t", `\t`,
 	)
-	return replacer.Replace(s)
+	return replacer.Replace(stripDiagramControlChars(s))
 }
 
 func escapeMermaidAlias(s string) string {
 	replacer := strings.NewReplacer(
 		"&", "&amp;",
-		"\x00", " ",
-		"\x0b", " ",
-		"\x0c", " ",
-		"\u0085", " ",
-		"\u2028", " ",
-		"\u2029", " ",
 		`\`, `\\`,
 		`"`, `&quot;`,
 		"\n", `\n`,
@@ -288,18 +289,12 @@ func escapeMermaidAlias(s string) string {
 		"<", `&lt;`,
 		">", `&gt;`,
 	)
-	return replacer.Replace(s)
+	return replacer.Replace(stripDiagramControlChars(s))
 }
 
 func escapeMermaidLabel(s string) string {
 	replacer := strings.NewReplacer(
 		"&", "&amp;",
-		"\x00", " ",
-		"\x0b", " ",
-		"\x0c", " ",
-		"\u0085", " ",
-		"\u2028", " ",
-		"\u2029", " ",
 		"\r\n", " ",
 		"\n", " ",
 		"\r", " ",
@@ -312,5 +307,5 @@ func escapeMermaidLabel(s string) string {
 		"<", `&lt;`,
 		">", `&gt;`,
 	)
-	return replacer.Replace(s)
+	return replacer.Replace(stripDiagramControlChars(s))
 }

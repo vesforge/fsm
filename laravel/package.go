@@ -11,7 +11,10 @@ import (
 	"github.com/vesforge/fsm/core"
 )
 
-const migrationName = "2026_12_27_000001_create_vesforge_fsm_tables"
+const (
+	migrationName              = "2026_12_27_000001_create_vesforge_fsm_tables"
+	migrationNameEntityIDIndex = "2026_12_29_000002_add_vesforge_fsm_entity_id_index"
+)
 
 // DiagramExporter renders a finite state machine definition as Mermaid or Graphviz DOT.
 type DiagramExporter interface {
@@ -66,6 +69,9 @@ func (p *Package) Config() Config {
 
 // Register validates SQL identifiers and wires embedded schema migrations and FSM CLI commands into app.
 func (p *Package) Register(app *laravel.Registrar) error {
+	if app == nil {
+		return errors.New("fsm/laravel: registrar is required")
+	}
 	cfg := p.Config()
 	if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
 		return err
@@ -73,13 +79,22 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	if err := core.ValidateTablePrefix(cfg.TablePrefix); err != nil {
 		return err
 	}
-	app.Migrations(db.Migration{
-		Name:          migrationName,
-		NoTransaction: true,
-		Run: func(ctx context.Context) error {
-			return migrateFromContext(ctx, cfg)
+	app.Migrations(
+		db.Migration{
+			Name:          migrationName,
+			NoTransaction: true,
+			Run: func(ctx context.Context) error {
+				return migrateFileFromContext(ctx, cfg, "0001_init.sql")
+			},
 		},
-	})
+		db.Migration{
+			Name:          migrationNameEntityIDIndex,
+			NoTransaction: true,
+			Run: func(ctx context.Context) error {
+				return migrateFileFromContext(ctx, cfg, "0002_entity_id_index.sql")
+			},
+		},
+	)
 	app.Commands(
 		&diagramCommand{cfg: cfg},
 		&auditCommand{cfg: cfg},

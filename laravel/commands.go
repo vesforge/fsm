@@ -151,6 +151,9 @@ func (cmd *auditCommand) Run(ctx context.Context, c *console.Console) error {
 	if offset < 0 {
 		return fmt.Errorf("fsm/laravel: -offset must be >= 0, got %d", offset)
 	}
+	if offset > core.MaxAuditOffset {
+		offset = core.MaxAuditOffset
+	}
 	if cmd.afterVersion < 0 {
 		return fmt.Errorf("fsm/laravel: -after-version must be >= 0, got %d", cmd.afterVersion)
 	}

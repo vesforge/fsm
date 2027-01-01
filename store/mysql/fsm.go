@@ -34,6 +34,11 @@ func (s *FSMStore) InExternalTx(ctx context.Context) bool {
 	return s.store.txOrNil(ctx) != nil
 }
 
+// ActiveTx returns the active transaction bound to ctx for this store, or nil.
+func (s *FSMStore) ActiveTx(ctx context.Context) core.DBTX {
+	return s.store.txOrNil(ctx)
+}
+
 // Create persists a new entity instance, returning core.ErrEntityAlreadyExists on duplicate key (Error 1062).
 // Uses a plain INSERT rather than INSERT IGNORE so strict length, NOT NULL, and JSON validation errors surface.
 func (s *FSMStore) Create(ctx context.Context, inst core.Instance) error {
@@ -459,13 +464,13 @@ func isDuplicateKeyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if matched, decided := findStructuredMySQLError(err); decided {
+	if matched, decided := findStructuredMySQLError(err, 1062, "23000"); decided {
 		return matched
 	}
 	return checkDuplicateKeyMessage(err)
 }
 
-func findStructuredMySQLError(err error) (matched bool, decided bool) {
+func findStructuredMySQLError(err error, targetNum uint64, targetSQLState string) (matched bool, decided bool) {
 	if err == nil {
 		return false, false
 	}
@@ -480,26 +485,26 @@ func findStructuredMySQLError(err error) (matched bool, decided bool) {
 		if num := rv.FieldByName("Number"); num.IsValid() {
 			switch num.Kind() {
 			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-				if num.Uint() != 1062 {
+				if num.Uint() != targetNum {
 					return false, true
 				}
-				return matchesSQLState23000(rv.FieldByName("SQLState")), true
+				return matchesSQLState(rv.FieldByName("SQLState"), targetSQLState), true
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-				if num.Int() != 1062 {
+				if num.Int() < 0 || uint64(num.Int()) != targetNum {
 					return false, true
 				}
-				return matchesSQLState23000(rv.FieldByName("SQLState")), true
+				return matchesSQLState(rv.FieldByName("SQLState"), targetSQLState), true
 			}
 		}
 	}
 	if single := errors.Unwrap(err); single != nil {
-		if m, d := findStructuredMySQLError(single); d {
+		if m, d := findStructuredMySQLError(single, targetNum, targetSQLState); d {
 			return m, true
 		}
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, sub := range multi.Unwrap() {
-			if m, d := findStructuredMySQLError(sub); d {
+			if m, d := findStructuredMySQLError(sub, targetNum, targetSQLState); d {
 				if m {
 					return true, true
 				}
@@ -539,14 +544,14 @@ func checkDuplicateKeyMessage(err error) bool {
 	return false
 }
 
-func matchesSQLState23000(field reflect.Value) bool {
+func matchesSQLState(field reflect.Value, target string) bool {
 	if !field.IsValid() {
 		return true
 	}
 	switch field.Kind() {
 	case reflect.String:
 		s := field.String()
-		return s == "" || s == "23000"
+		return s == "" || s == target
 	case reflect.Array:
 		if field.Len() == 5 && field.Type().Elem().Kind() == reflect.Uint8 {
 			var buf [5]byte
@@ -558,12 +563,12 @@ func matchesSQLState23000(field reflect.Value) bool {
 					allZero = false
 				}
 			}
-			return allZero || string(buf[:]) == "23000"
+			return allZero || string(buf[:]) == target
 		}
 	case reflect.Slice:
 		if field.Type().Elem().Kind() == reflect.Uint8 {
 			s := string(field.Bytes())
-			return s == "" || s == "23000"
+			return s == "" || s == target
 		}
 	}
 	return false

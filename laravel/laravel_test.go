@@ -1020,7 +1020,10 @@ func (fakeConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error
 func (fakeConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
 	return driver.RowsAffected(0), nil
 }
-func (fakeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+func (fakeConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "RELEASE_LOCK") {
+		return &staticRows{cols: []string{"ok"}, data: [][]driver.Value{{int64(1)}}}, nil
+	}
 	return fakeRows{}, nil
 }
 

@@ -37,6 +37,10 @@ func TestMySQLIntegration(t *testing.T) {
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
+	// Re-running Migrate must be idempotent (including 0002_entity_id_index.sql Error 1061 tolerance).
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
 
 	reset := func(t *testing.T) {
 		t.Helper()

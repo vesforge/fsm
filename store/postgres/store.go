@@ -90,7 +90,31 @@ func (s *Store) FSM() *FSMStore {
 
 // Migrate executes the embedded PostgreSQL schema migrations statement-by-statement.
 // A session-level advisory lock serializes concurrent Migrate calls for the same schema and prefix.
-func (s *Store) Migrate(ctx context.Context) (retErr error) {
+func (s *Store) Migrate(ctx context.Context) error {
+	entries, err := fs.ReadDir(migrations.PostgresFS, "postgres")
+	if err != nil {
+		return fmt.Errorf("postgres: read embedded migrations: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	return s.migrateFiles(ctx, names)
+}
+
+// MigrateFile executes a single embedded PostgreSQL schema migration file by name
+// under the store's migration advisory lock.
+func (s *Store) MigrateFile(ctx context.Context, name string) error {
+	if !strings.HasSuffix(name, ".sql") || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("postgres: invalid migration file %q", name)
+	}
+	return s.migrateFiles(ctx, []string{name})
+}
+
+func (s *Store) migrateFiles(ctx context.Context, names []string) (retErr error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("postgres: acquire migration connection: %w", err)
@@ -116,22 +140,15 @@ func (s *Store) Migrate(ctx context.Context) (retErr error) {
 		}
 	}
 
-	entries, err := fs.ReadDir(migrations.PostgresFS, "postgres")
-	if err != nil {
-		return fmt.Errorf("postgres: read embedded migrations: %w", err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
-			continue
-		}
-		raw, err := fs.ReadFile(migrations.PostgresFS, "postgres/"+entry.Name())
+	for _, name := range names {
+		raw, err := fs.ReadFile(migrations.PostgresFS, "postgres/"+name)
 		if err != nil {
-			return fmt.Errorf("postgres: read migration %s: %w", entry.Name(), err)
+			return fmt.Errorf("postgres: read migration %s: %w", name, err)
 		}
 		sqlText := s.rewriteSQL(string(raw))
 		for _, stmt := range splitStatements(sqlText) {
 			if _, err := conn.ExecContext(ctx, stmt); err != nil {
-				return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
+				return fmt.Errorf("postgres: apply migration %s: %w", name, err)
 			}
 		}
 	}

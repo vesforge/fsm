@@ -573,4 +573,52 @@ func runFSMIntegrationSuite(
 			t.Fatalf("expected 0 audit rows after savepoint rollback, got %+v", recs)
 		}
 	})
+
+	t.Run("EntityIDOnlyAuditAndReentrantFire", func(t *testing.T) {
+		reset(t)
+		m := buildOrderMachine(t)
+		var order []string
+		var r *core.Runner[orderState, orderEvent, orderCtx]
+		var err error
+		r, err = core.NewRunner(store, m,
+			core.WithOnTransitionTx[orderState, orderEvent, orderCtx](func(txCtx context.Context, rec core.TransitionRecord, _ orderCtx) error {
+				if rec.EntityID == "re-1" && rec.ToState == string(statePaid) {
+					_, fErr := r.Fire(txCtx, "order", "re-1", eventShip, orderCtx{})
+					return fErr
+				}
+				return nil
+			}),
+			core.WithAfterCommit[orderState, orderEvent, orderCtx](func(_ context.Context, rec core.TransitionRecord, _ orderCtx) error {
+				order = append(order, rec.ToState)
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "re-1"); err != nil {
+			t.Fatalf("Init re-1: %v", err)
+		}
+		if _, err := r.Init(ctx, "order", "other-1"); err != nil {
+			t.Fatalf("Init other-1: %v", err)
+		}
+		if _, err := r.Fire(ctx, "order", "re-1", eventPay, orderCtx{allow: true}); err != nil {
+			t.Fatalf("re-entrant Fire: %v", err)
+		}
+		if _, err := r.Fire(ctx, "order", "other-1", eventPay, orderCtx{allow: true}); err != nil {
+			t.Fatalf("Fire other-1: %v", err)
+		}
+		if len(order) < 2 || order[0] != string(statePaid) || order[1] != string(stateShipped) {
+			t.Fatalf("expected FIFO after-commit [paid shipped], got %v", order)
+		}
+
+		// EntityID-only audit query exercises idx_fsm_transitions_entity_id.
+		byID, err := r.Audit(ctx, "", "re-1")
+		if err != nil {
+			t.Fatalf("Audit entity_id only: %v", err)
+		}
+		if len(byID) != 2 || byID[0].ToState != string(statePaid) || byID[1].ToState != string(stateShipped) {
+			t.Fatalf("unexpected EntityID-only audit records: %+v", byID)
+		}
+	})
 }

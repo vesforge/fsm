@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `store/postgres`, `store/mysql`, `laravel`: Added `MigrateFile` and `FSMStore.ActiveTx`, serialized MySQL `Migrate` with `GET_LOCK`/`RELEASE_LOCK` on a pinned connection, and registered incremental Laravel migrations for `0001_init.sql` and `0002_entity_id_index.sql`.
 - `migrations`, `store/postgres`, `store/mysql`: Added `0002_entity_id_index.sql` (`idx_fsm_transitions_entity_id`) for `EntityID`-only audit queries, shared `internal/sqlscan` SQL tokenizer/rewriter, and PostgreSQL `pg_advisory_lock` guarding concurrent `Migrate`.
 - `core`: Exported `ExternalTxDetector`, `ErrNonTransactionalDBTX`, `IsTxCleared`, and `MaxAuditOffset = 100000`.
 - `laravel`: Added `-offset` and `-after-version` flags to `fsm:audit`, `ErrSchemaUnsupported` for MySQL/MariaDB schema configs, and cell sanitization in audit table output.
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Repository hygiene and CI gates: `.gitattributes`, `.editorconfig`, `.golangci.yml`, `CONTRIBUTING.md`, `SECURITY.md`, `golangci-lint`, `govulncheck`, weekly `go.laravel.com@latest` compatibility workflow, Postgres/MySQL service containers in CI, and Dependabot configuration.
 
 ### Changed
+- `core`, `store/mysql`, `laravel`: Scoped re-entrant `Runner.Fire` `AfterCommit` queues to the active store/transaction identity, ensured panic cleanup via `defer`, propagated root `afterCommitValidator` to nested `Fire` calls, fixed `MemoryStore` closed-overlay panic and `IsTxCleared` parity, stripped all C0/C1/DEL control characters in `Mermaid()`/`DOT()`, fixed comment-prefixed `CREATE INDEX` Error 1061 tolerance in MySQL `Migrate`, guarded non-transactional `*db.DB` in `WithTx` and `Register(nil)`, and clamped `-offset` in `fsm:audit`.
 - `core`: Supported re-entrant `Runner.Fire` inside `OnTransitionTx`/`OnEnter`/`Action` with FIFO root `AfterCommit` hook flushing; returned the applied `FireResult` wrapped in `ErrAfterCommit` when an external scheduler fails; cleared store-owned transactions on `WithTx(ctx, nil)` / `WithScopedTx(ctx, nil, ...)`; hardened `MemoryStore` commit window, lock cancellation, and `nil` context safety; escaped `&` (`&amp;&amp;`), control characters, U+2028/U+2029, and additional reserved keywords in `Mermaid()`.
 - `store/postgres`, `store/mysql`: Joined savepoint rollback errors into returned errors and hardened duplicate-key detection.
 - `core`: Renamed stateless `Machine.Fire` return type from `TransitionResult[S, E]` to `StepResult[S, E]` so `core.TransitionResult` represents the `Store.Transition` outcome (`Instance`, `Record`, `Committed`).
@@ -29,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `core`: Added `MaxAuditLimit = 1000` (enforced across all stores and `fsm:audit`), `IsNilDBTX`, `WithScopedTx`, `TxFromContextForOwner` (with explicit `scoped` flag and comparable-owner guard), `IsManualTxContext`, `WithAfterCommitValidator` (cleared when overriding `WithAfterCommitScheduler`), per-`Runner` monotonic ID generator, and microsecond timestamp truncation.
 - `migrations`, `store/postgres`, `store/mysql`: Switched MySQL tables to `COLLATE=utf8mb4_bin` for case-sensitive parity with PostgreSQL; bound JSON metadata as `string` in both PostgreSQL (`::jsonb`) and MySQL (`interpolateParams=true`); tightened MySQL duplicate-key 1062 detection via structured error number inspection.
 - `laravel`: Scoped transaction extraction to the resolved connection pool while honoring manual `core.WithTx(ctx, *db.DB)` calls, stripped `core.txContextKey` before `db.AfterCommit`, and ordered `WithAfterCommitScheduler` before `WithAfterCommitValidator` so caller overrides take effect cleanly.
-- CI: Migrated `.golangci.yml` to v2 schema, upgraded CI to `golangci-lint-action@v7` (`v2.13.2`), added `-count=1` to `-race` test steps, added `govulncheck` to `test-integration`, and updated Postgres/MySQL healthchecks.
+- CI: Migrated `.golangci.yml` to v2 schema, upgraded CI to `golangci-lint-action@v9` (`v2.13.2`), pinned GitHub Actions SHAs and `govulncheck@v1.11.0`, added MariaDB 10.6 integration testing, added `-count=1` to `-race` test steps, added `govulncheck` to `test-integration`, and updated Postgres/MySQL healthchecks.
 - `core`: `Mermaid()` rejects/aliases reserved keywords, uses `s_state` fallback, and escapes `;`, `%%`, `"`, `:`, `-->`, `<`, `>` in aliases and labels; `DOT()` avoids `__start` state name collisions.
 - `store/postgres`, `store/mysql`, `core`: Aligned `Audit` ordering (`version` when both `EntityType` and `EntityID` are set, `created_at, id` when `EntityID` is empty) and `DefaultAuditLimit = 100`.
 - `laravel`, `integration`: Updated `golang.org/x/net` and `golang.org/x/crypto` dependencies for security fixes.
