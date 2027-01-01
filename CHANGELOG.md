@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 ### Added
 - `store/postgres`, `store/mysql`, `laravel`: Added `MigrateFile` and `FSMStore.ActiveTx`, serialized MySQL `Migrate` with `GET_LOCK`/`RELEASE_LOCK` on a pinned connection, and registered incremental Laravel migrations for `0001_init.sql` and `0002_entity_id_index.sql`.
 - `migrations`, `store/postgres`, `store/mysql`: Added `0002_entity_id_index.sql` (`idx_fsm_transitions_entity_id`) for `EntityID`-only audit queries, shared `internal/sqlscan` SQL tokenizer/rewriter, and PostgreSQL `pg_advisory_lock` guarding concurrent `Migrate`.
